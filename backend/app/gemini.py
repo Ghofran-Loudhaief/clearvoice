@@ -121,8 +121,12 @@ class GeminiTranscriber:
     async def _candidates(self, client: httpx.AsyncClient) -> list[str]:
         if self._models is None:
             configured = [m.strip().removeprefix("models/") for m in settings.gemini_model.split(",")]
+            # « auto » dans la liste = ajouter ensuite les modèles Flash trouvés automatiquement.
+            auto = not configured or any(m.lower() == "auto" for m in configured)
             configured = [m for m in configured if m and m.lower() != "auto"]
-            self._models = (configured or await self._discover(client))[:MAX_CANDIDATES]
+            if auto:
+                configured += [m for m in await self._discover(client) if m not in configured]
+            self._models = configured[:MAX_CANDIDATES]
             log.info("Gemini : modèles retenus -> %s", ", ".join(self._models))
         models = list(self._models)
         if self._preferred in models:
