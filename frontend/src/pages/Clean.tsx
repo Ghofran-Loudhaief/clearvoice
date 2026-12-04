@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { ArrowRight, Download, FileAudio, FileText, Mic, RotateCcw, Sparkles } from 'lucide-react'
 import { AudioPlayer, ComparePlayer } from '../components/AudioPlayer'
 import { Button, Card, EmptyState, Notice, PageHeader, buttonClass, cx } from '../components/ui'
-import { ApiError, convertToMp3, denoise } from '../lib/api'
+import { ApiError, cleanedFileName, convertToMp3, convertToWav, denoise } from '../lib/api'
 import type { Strength } from '../lib/api'
 import { downloadBlob, formatTime } from '../lib/audio'
 import { useObjectUrl, useSessions } from '../lib/store'
@@ -18,7 +18,7 @@ export default function Clean() {
   const { current, update, ready } = useSessions()
   const [strength, setStrength] = useState<Strength>(current?.strength ?? 'balanced')
   const [working, setWorking] = useState(false)
-  const [converting, setConverting] = useState(false)
+  const [converting, setConverting] = useState<'wav' | 'mp3' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const originalUrl = useObjectUrl(current?.original)
@@ -65,17 +65,20 @@ export default function Clean() {
     }
   }
 
-  const downloadMp3 = async () => {
-    if (!current.cleaned) return
+  const download = async (format: 'wav' | 'mp3') => {
+    const cleaned = current.cleaned
+    if (!cleaned) return
     setError(null)
-    setConverting(true)
+    setConverting(format)
     try {
-      const mp3 = await convertToMp3(current.cleaned, 'audio.wav')
-      downloadBlob(mp3, `${current.name} - nettoyé.mp3`)
+      let file = cleaned
+      if (format === 'mp3') file = await convertToMp3(cleaned, cleanedFileName(cleaned))
+      else if (cleaned.type !== 'audio/wav') file = await convertToWav(cleaned, cleanedFileName(cleaned))
+      downloadBlob(file, `${current.name} - nettoyé.${format}`)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Le téléchargement a échoué. Réessayez.')
     } finally {
-      setConverting(false)
+      setConverting(null)
     }
   }
 
@@ -195,11 +198,19 @@ export default function Clean() {
             <div className="mt-4 flex flex-wrap gap-2">
               <Button
                 icon={Download}
-                onClick={() => downloadBlob(current.cleaned!, `${current.name} - nettoyé.wav`)}
+                loading={converting === 'wav'}
+                disabled={converting !== null}
+                onClick={() => download('wav')}
               >
                 Télécharger en WAV
               </Button>
-              <Button variant="secondary" icon={Download} loading={converting} onClick={downloadMp3}>
+              <Button
+                variant="secondary"
+                icon={Download}
+                loading={converting === 'mp3'}
+                disabled={converting !== null}
+                onClick={() => download('mp3')}
+              >
                 Télécharger en MP3
               </Button>
               <Button variant="ghost" onClick={() => downloadBlob(current.original, current.fileName)}>

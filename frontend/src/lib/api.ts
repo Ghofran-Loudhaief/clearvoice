@@ -59,19 +59,35 @@ export async function getStatus(): Promise<ServerStatus> {
   return (await request('/api/status')).json()
 }
 
+/** Nom de fichier à donner à l'audio nettoyé quand on le renvoie au serveur. */
+export function cleanedFileName(blob: Blob): string {
+  return blob.type === 'audio/flac' ? 'audio.flac' : 'audio.wav'
+}
+
 export async function denoise(
   blob: Blob,
   filename: string,
   strength: Strength,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  const res = await request('/api/denoise', { method: 'POST', body: form(blob, filename, { strength }), signal })
-  return new Blob([await res.arrayBuffer()], { type: 'audio/wav' })
+  // FLAC : même son que le WAV, sans perte, mais bien plus léger, donc reçu plus vite.
+  const res = await request('/api/denoise', {
+    method: 'POST',
+    body: form(blob, filename, { strength, format: 'flac' }),
+    signal,
+  })
+  const type = res.headers.get('content-type')?.includes('flac') ? 'audio/flac' : 'audio/wav'
+  return new Blob([await res.arrayBuffer()], { type })
 }
 
 export async function convertToMp3(blob: Blob, filename: string): Promise<Blob> {
   const res = await request('/api/convert', { method: 'POST', body: form(blob, filename) })
   return new Blob([await res.arrayBuffer()], { type: 'audio/mpeg' })
+}
+
+export async function convertToWav(blob: Blob, filename: string): Promise<Blob> {
+  const res = await request('/api/convert', { method: 'POST', body: form(blob, filename, { format: 'wav' }) })
+  return new Blob([await res.arrayBuffer()], { type: 'audio/wav' })
 }
 
 /** Extrait le son d'une vidéo. La vidéo elle-même n'est pas conservée. */

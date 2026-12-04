@@ -12,13 +12,24 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import dtln
 from .config import settings
 
-RNNOISE_MODEL = "sh.rnnn"  # parole / bruits d'environnement variés
+# Modèle « beguiling-drafter » : sur nos essais, il préserve la voix là où le modèle
+# précédent (sh) l'étouffait (voix téléphonique, enregistrements anciens ou très bruités).
+RNNOISE_MODEL = "bd.rnnn"
 
-# Part de signal débruité réinjectée. En dessous de 1, on conserve un peu
-# d'ambiance : la voix reste naturelle et on évite l'effet « robot ».
-STRENGTH_MIX = {"light": 0.72, "balanced": 0.9, "strong": 1.0}
+# Deux moteurs de débruitage, tous deux exécutés en local :
+# - RNNoise (filtre `arnndn` de FFmpeg) : très rapide, efficace sur les bruits réguliers ;
+# - DTLN (voir dtln.py) : plus lent, mais bien meilleur sur les bruits forts ou changeants.
+#
+# RNNOISE_PASSES : passages successifs de RNNoise et part de signal débruité gardée à chacun.
+# Le second passage retire le bruit laissé par le premier, surtout dans les pauses.
+# AMBIENCE : part du son d'origine réinjectée après DTLN, pour un rendu moins « studio ».
+STRENGTHS = ("light", "balanced", "strong")
+RNNOISE_PASSES = {"light": (1.0, 0.5), "balanced": (1.0, 0.5), "strong": (1.0, 1.0)}
+DTLN_LEVELS = {"balanced": 0.03, "strong": 0.0}  # niveau -> AMBIENCE
+CROSSOVER_HZ = 7500  # DTLN traite la voix jusqu'à 8 kHz ; RNNoise garde les aigus au-delà
 
 TARGET_PEAK_DB = -1.5
 MAX_GAIN_DB = 12.0
@@ -111,8 +122,39 @@ def _max_volume(path: Path) -> float | None:
     return float(match.group(1)) if match else None
 
 
+def _rnnoise(strength: str) -> str:
+    passes = RNNOISE_PASSES.get(strength, RNNOISE_PASSES["balanced"])
+    return ",".join(f"arnndn=m={RNNOISE_MODEL}:mix={mix}" for mix in passes)
+
+
+def _clean_with_dtln(src: Path, workdir: Path, channels: int) -> Path | None:
+    """Passe la voix dans DTLN. Renvoie le son nettoyé (PCM brut 16 kHz), ou None en cas d'échec."""
+    noisy, cleaned = workdir / "dtln_in.f32", workdir / "dtln_out.f32"
+    try:
+        res = _run(
+            [
+                settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(src), "-vn", "-map", "0:a:0", "-af", "highpass=f=70",
+                "-ac", str(channels), "-ar", str(dtln.SAMPLE_RATE), "-f", "f32le", str(noisy),
+            ]
+        )
+        if res.returncode != 0 or not noisy.exists():
+            return None
+        dtln.process(noisy, cleaned, channels)
+        return cleaned
+    except Exception:  # bibliothèque absente, mémoire insuffisante… : RNNoise prend le relais
+        cleaned.unlink(missing_ok=True)
+        return None
+    finally:
+        noisy.unlink(missing_ok=True)
+
+
 def denoise(src: Path, dst: Path, strength: str = "balanced") -> AudioInfo:
-    """Produit un vrai fichier WAV nettoyé (48 kHz, 16 bits). `src` n'est jamais modifié."""
+    """Produit un vrai fichier nettoyé (48 kHz, 16 bits). `src` n'est jamais modifié.
+
+    L'extension de `dst` choisit le format : `.wav`, ou `.flac` (sans perte lui aussi,
+    mais plusieurs fois plus léger, donc plus rapide à renvoyer au navigateur).
+    """
     info = probe(src)
     check_duration(info)
 
@@ -120,42 +162,96 @@ def denoise(src: Path, dst: Path, strength: str = "balanced") -> AudioInfo:
     if not model.exists():
         raise AudioError("Le modèle de réduction de bruit est manquant sur le serveur.")
 
-    mix = STRENGTH_MIX.get(strength, STRENGTH_MIX["balanced"])
     channels = 2 if info.channels >= 2 else 1
+    layout = "stereo" if channels == 2 else "mono"
     stage = dst.with_name(dst.stem + "_stage.wav")
+    inputs = ["-i", str(src.resolve())]
+    # Coupe-bas doux (ronflements, vibrations), puis passage en 48 kHz, la cadence de RNNoise.
+    prepare = f"[0:a:0]highpass=f=70,aresample=48000,aformat=channel_layouts={layout}"
 
-    # Étape 1 : coupe-bas doux (ronflements, vibrations) puis RNNoise.
-    # RNNoise travaille en 48 kHz ; le modèle est référencé en relatif (cwd)
-    # pour éviter tout souci d'échappement de chemin, notamment sous Windows.
-    filters = f"highpass=f=70,aresample=48000,arnndn=m={RNNOISE_MODEL}:mix={mix}"
+    voice = None
+    if strength in DTLN_LEVELS and dtln.available():
+        voice = _clean_with_dtln(src, dst.parent, channels)
+
+    if voice is None:
+        graph = f"{prepare},{_rnnoise(strength)}[clean]"
+    else:
+        inputs += ["-f", "f32le", "-ar", str(dtln.SAMPLE_RATE), "-ac", str(channels), "-i", str(voice.resolve())]
+        parts = [f"[1:a]aresample=48000,aformat=channel_layouts={layout}[voice]"]
+        mix = ["[voice]"]
+        ambience = DTLN_LEVELS[strength]
+        wideband = info.sample_rate > dtln.SAMPLE_RATE
+        if wideband and ambience:
+            parts.append(f"{prepare},asplit[forhigh][foramb]")
+        if wideband:
+            # Les aigus au-delà de 8 kHz (l'« air » de la voix) viennent de RNNoise.
+            source = "[forhigh]" if ambience else prepare
+            cut = f"highpass=f={CROSSOVER_HZ}:p=2"
+            parts.append(f"{source}{'' if ambience else ','}{_rnnoise('strong')},{cut},{cut}[high]")
+            mix.append("[high]")
+        if ambience:
+            source = "[foramb]" if wideband else prepare + ","
+            parts.append(f"{source}volume={ambience}[amb]")
+            mix.append("[amb]")
+        if len(mix) > 1:
+            parts.append(f"{''.join(mix)}amix=inputs={len(mix)}:normalize=0[clean]")
+        else:
+            parts[0] = parts[0].replace("[voice]", "[clean]")
+        graph = ";".join(parts)
+
+    # Le niveau maximal est mesuré dans la même passe, sur une copie du signal :
+    # pas besoin de relire le fichier ensuite. Le modèle RNNoise est référencé en
+    # relatif (cwd) pour éviter tout souci d'échappement de chemin, notamment sous Windows.
+    graph += ";[clean]asplit[out][probe];[probe]volumedetect[level]"
     res = _run(
         [
-            settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-            "-i", str(src.resolve()), "-vn", "-map", "0:a:0",
-            "-af", filters, "-ac", str(channels), "-ar", "48000",
-            "-c:a", "pcm_f32le", str(stage.resolve()),
+            settings.ffmpeg, "-hide_banner", "-nostats", "-y", *inputs,
+            "-vn", "-filter_complex", graph,
+            "-map", "[out]", "-ar", "48000", "-c:a", "pcm_f32le", str(stage.resolve()),
+            "-map", "[level]", "-f", "null", "-",
         ],
         cwd=settings.models_dir,
     )
+    if voice is not None:
+        voice.unlink(missing_ok=True)
     if res.returncode != 0 or not stage.exists():
         raise AudioError("Le nettoyage a échoué sur ce fichier. Essayez un autre format.")
 
     # Étape 2 : simple remise à niveau (gain constant, sans compression) pour
     # une écoute confortable sans modifier la dynamique naturelle de la voix.
     gain = 0.0
-    peak = _max_volume(stage)
+    match = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?) dB", res.stderr)
+    peak = float(match.group(1)) if match else _max_volume(stage)
     if peak is not None and peak > -70:
         gain = max(-MAX_GAIN_DB, min(MAX_GAIN_DB, TARGET_PEAK_DB - peak))
+    if dst.suffix.lower() == ".flac":
+        codec = ["-c:a", "flac", "-sample_fmt", "s16", "-compression_level", "2"]
+    else:
+        codec = ["-c:a", "pcm_s16le"]
     res = _run(
         [
             settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-            "-i", str(stage), "-af", f"volume={gain:.2f}dB",
-            "-c:a", "pcm_s16le", str(dst),
+            "-i", str(stage), "-af", f"volume={gain:.2f}dB", *codec, str(dst),
         ]
     )
     stage.unlink(missing_ok=True)
     if res.returncode != 0 or not dst.exists():
         raise AudioError("Le nettoyage a échoué sur ce fichier. Essayez un autre format.")
+    return info
+
+
+def to_wav(src: Path, dst: Path) -> AudioInfo:
+    """Sert au téléchargement WAV de l'audio nettoyé."""
+    info = probe(src)
+    check_duration(info)
+    res = _run(
+        [
+            settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(src), "-vn", "-map", "0:a:0", "-c:a", "pcm_s16le", str(dst),
+        ]
+    )
+    if res.returncode != 0 or not dst.exists():
+        raise AudioError("La conversion en WAV a échoué.")
     return info
 
 

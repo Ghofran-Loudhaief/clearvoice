@@ -35,7 +35,7 @@ app.add_middleware(
 )
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
-ALLOWED_EXTENSIONS = {".wav", ".mp3", ".m4a", ".ogg"} | VIDEO_EXTENSIONS
+ALLOWED_EXTENSIONS = {".wav", ".mp3", ".m4a", ".ogg", ".flac"} | VIDEO_EXTENSIONS
 # Le navigateur peut envoyer seulement le son de la vidéo (.aac), bien plus léger.
 EXTRACT_EXTENSIONS = VIDEO_EXTENSIONS | {".aac"}
 
@@ -89,38 +89,44 @@ async def status():
 
 
 @app.post("/api/denoise")
-async def denoise(file: UploadFile = File(...), strength: str = Form("balanced")):
+async def denoise(
+    file: UploadFile = File(...), strength: str = Form("balanced"), format: str = Form("wav")
+):
     """Nettoie l'audio en local et renvoie un fichier WAV. L'original n'est pas modifié."""
-    if strength not in audio.STRENGTH_MIX:
+    if strength not in audio.STRENGTHS:
         raise HTTPException(422, "Niveau de nettoyage inconnu.")
     workdir = Path(tempfile.mkdtemp(prefix="clearvoice_"))
     try:
         src = await _save_upload(file, workdir)
-        dst = workdir / "clean.wav"
+        # FLAC : même son, sans perte, mais bien plus léger à renvoyer que le WAV.
+        dst = workdir / ("clean.flac" if format == "flac" else "clean.wav")
         info = await audio.run_blocking(audio.denoise, src, dst, strength)
     except BaseException:
         _cleanup(workdir)
         raise
     return FileResponse(
         dst,
-        media_type="audio/wav",
+        media_type="audio/flac" if dst.suffix == ".flac" else "audio/wav",
         headers={"X-Audio-Duration": f"{info.duration:.3f}"},
         background=BackgroundTask(_cleanup, workdir),
     )
 
 
 @app.post("/api/convert")
-async def convert(file: UploadFile = File(...)):
-    """Convertit un audio en MP3 pour un téléchargement plus léger."""
+async def convert(file: UploadFile = File(...), format: str = Form("mp3")):
+    """Convertit un audio en MP3 (téléchargement léger) ou en WAV (sans perte)."""
     workdir = Path(tempfile.mkdtemp(prefix="clearvoice_"))
     try:
         src = await _save_upload(file, workdir)
-        dst = workdir / "audio.mp3"
-        await audio.run_blocking(audio.to_mp3, src, dst)
+        wav = format == "wav"
+        dst = workdir / ("audio.wav" if wav else "audio.mp3")
+        await audio.run_blocking(audio.to_wav if wav else audio.to_mp3, src, dst)
     except BaseException:
         _cleanup(workdir)
         raise
-    return FileResponse(dst, media_type="audio/mpeg", background=BackgroundTask(_cleanup, workdir))
+    return FileResponse(
+        dst, media_type="audio/wav" if wav else "audio/mpeg", background=BackgroundTask(_cleanup, workdir)
+    )
 
 
 @app.post("/api/extract-audio")

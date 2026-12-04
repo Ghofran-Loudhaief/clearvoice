@@ -47,6 +47,25 @@ def test_denoise_returns_a_real_wav(noisy_wav):
     assert res.content[:4] == b"RIFF" and len(res.content) > 100_000
 
 
+def test_denoise_can_answer_in_flac_and_convert_back_to_wav(noisy_wav):
+    with noisy_wav.open("rb") as f:
+        wav = client.post("/api/denoise", files={"file": ("essai.wav", f)}, data={"strength": "balanced"})
+    with noisy_wav.open("rb") as f:
+        flac = client.post(
+            "/api/denoise", files={"file": ("essai.wav", f)}, data={"strength": "balanced", "format": "flac"}
+        )
+    assert flac.status_code == 200
+    assert flac.headers["content-type"] == "audio/flac"
+    assert flac.content[:4] == b"fLaC"
+    assert len(flac.content) < len(wav.content)
+
+    back = client.post("/api/convert", files={"file": ("audio.flac", flac.content)}, data={"format": "wav"})
+    assert back.status_code == 200
+    # Sans perte : on retrouve exactement les mêmes échantillons que la réponse WAV directe.
+    assert back.content[-4096:] == wav.content[-4096:]
+    assert abs(len(back.content) - len(wav.content)) < 200
+
+
 def test_denoise_rejects_unknown_format():
     res = client.post("/api/denoise", files={"file": ("notes.txt", b"bonjour")})
     assert res.status_code == 415
@@ -137,3 +156,17 @@ def test_sound_extracted_by_the_browser_is_accepted(tmp_path):
         res = client.post("/api/extract-audio", files={"file": ("reunion.aac", f)})
     assert res.status_code == 200
     assert res.headers["content-type"] == "audio/mp4"
+
+
+def test_dtln_engine_is_available_and_keeps_the_length(tmp_path):
+    import numpy as np
+
+    from app import dtln
+
+    assert dtln.available()
+    src, dst = tmp_path / "in.f32", tmp_path / "out.f32"
+    np.random.default_rng(0).normal(0, 0.05, 16000 * 2).astype(np.float32).tofile(src)  # 1 s, stéréo
+    dtln.process(src, dst, channels=2)
+    assert dst.stat().st_size == src.stat().st_size
+    # Un bruit sans voix doit sortir nettement plus faible qu'il n'est entré.
+    assert np.abs(np.fromfile(dst, np.float32)).mean() < np.abs(np.fromfile(src, np.float32)).mean() / 2

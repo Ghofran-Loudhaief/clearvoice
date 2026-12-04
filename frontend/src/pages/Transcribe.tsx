@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Check, Copy, Download, FileText, Languages, RotateCcw } from 'lucide-react'
 import { Button, Card, EmptyState, Notice, PageHeader, ProgressBar, Segmented } from '../components/ui'
-import { ApiError, getStatus, transcribe } from '../lib/api'
+import { ApiError, cleanedFileName, getStatus, transcribe } from '../lib/api'
 import type { Language } from '../lib/api'
 import { downloadBlob, languageName } from '../lib/audio'
 import { useSessions } from '../lib/store'
@@ -105,7 +105,7 @@ export default function Transcribe() {
     abortRef.current = controller
     const useCleaned = source === 'cleaned' && current.cleaned
     const blob = useCleaned ? current.cleaned! : current.original
-    const fileName = useCleaned ? 'audio.wav' : current.fileName
+    const fileName = useCleaned ? cleanedFileName(blob) : current.fileName
     const save = (value: string, lang: string) => {
       setText(value)
       update({
