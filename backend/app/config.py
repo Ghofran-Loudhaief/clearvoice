@@ -28,6 +28,8 @@ class Settings:
             os.getenv("GEMINI_API_BASE", "") or "https://generativelanguage.googleapis.com"
         ).rstrip("/")
     )
+    # Nombre d'appels Gemini envoyés en même temps (segments audio, blocs de texte).
+    gemini_parallel: int = field(default_factory=lambda: max(1, min(_int("GEMINI_PARALLEL", 3), 8)))
     max_upload_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_MB", 200))
     max_video_mb: int = field(default_factory=lambda: _int("MAX_VIDEO_UPLOAD_MB", 2000))
     max_duration_minutes: int = field(default_factory=lambda: _int("MAX_DURATION_MINUTES", 90))

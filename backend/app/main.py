@@ -5,9 +5,11 @@ temporaire supprimé dès la réponse envoyée.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import tempfile
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -142,6 +144,29 @@ async def extract_audio(file: UploadFile = File(...)):
     )
 
 
+async def _in_parallel(jobs: dict, results: list):
+    """Exécute les appels Gemini à plusieurs en même temps (settings.gemini_parallel).
+
+    Chaque résultat est rangé à sa place dans `results` : l'ordre du texte est conservé.
+    Rend la main après chaque appel terminé, pour faire avancer la progression.
+    """
+    gate = asyncio.Semaphore(settings.gemini_parallel)
+
+    async def run(index: int, job) -> None:
+        async with gate:
+            results[index] = await job()
+
+    tasks = [asyncio.create_task(run(i, job)) for i, job in jobs.items()]
+    try:
+        for finished in asyncio.as_completed(tasks):
+            await finished
+            yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @app.post("/api/transcribe")
 async def transcribe(file: UploadFile = File(...), language: str = Form("auto")):
     """Transcrit l'audio avec Gemini. Appelé uniquement sur action explicite de l'utilisateur.
@@ -170,21 +195,39 @@ async def transcribe(file: UploadFile = File(...), language: str = Form("auto"))
         def line(payload: dict) -> bytes:
             return (json.dumps(payload, ensure_ascii=False) + "\n").encode()
 
-        texts: list[str] = []
-        detected = ""
+        results: list[tuple[str, str, str] | None] = [None] * len(chunks)
+        detected = language if language != "auto" else ""
+
+        def text_so_far() -> str:
+            # Seulement le début continu : on ne recolle jamais deux passages non voisins.
+            texts = []
+            for item in results:
+                if item is None:
+                    break
+                if item[0]:
+                    texts.append(item[0])
+            return "\n\n".join(texts)
+
         try:
             yield line({"type": "progress", "done": 0, "total": len(chunks)})
             async with httpx.AsyncClient() as client:
-                for i, chunk in enumerate(chunks):
-                    # Une fois la langue identifiée, on la conserve pour les segments suivants.
-                    lang = language if language != "auto" else (detected if detected in ("fr", "en", "ar") else "auto")
-                    text, found, _model = await transcriber.transcribe_chunk(client, chunk, lang)
-                    chunk.unlink(missing_ok=True)
-                    if text:
-                        texts.append(text)
-                    detected = detected or (language if language != "auto" else found)
-                    yield line({"type": "progress", "done": i + 1, "total": len(chunks)})
-            yield line({"type": "result", "text": "\n\n".join(texts), "language": detected})
+                done = 0
+                if language == "auto" and chunks:
+                    # Le premier segment sert à identifier la langue, conservée pour les suivants.
+                    results[0] = await transcriber.transcribe_chunk(client, chunks[0], "auto")
+                    detected = results[0][1]
+                    done = 1
+                    yield line({"type": "progress", "done": done, "total": len(chunks)})
+                lang = detected if detected in ("fr", "en", "ar") else "auto"
+                jobs = {
+                    i: partial(transcriber.transcribe_chunk, client, chunks[i], lang)
+                    for i in range(done, len(chunks))
+                }
+                # Les segments restants sont envoyés à plusieurs en même temps.
+                async for _ in _in_parallel(jobs, results):
+                    done += 1
+                    yield line({"type": "progress", "done": done, "total": len(chunks)})
+            yield line({"type": "result", "text": text_so_far(), "language": detected})
         except GeminiError as exc:
             yield line(
                 {
@@ -193,7 +236,7 @@ async def transcribe(file: UploadFile = File(...), language: str = Form("auto"))
                     "detail": exc.message,
                     "retry_after": exc.retry_after,
                     # On ne perd pas ce qui a déjà été transcrit avant l'erreur.
-                    "partial_text": "\n\n".join(texts),
+                    "partial_text": text_so_far(),
                     "language": detected,
                 }
             )
@@ -236,16 +279,29 @@ async def translate(req: TranslateRequest):
         def line(payload: dict) -> bytes:
             return (json.dumps(payload, ensure_ascii=False) + "\n").encode()
 
-        parts: list[str] = []
+        results: list[str | None] = [None] * len(blocks)
+
+        def text_so_far() -> str:
+            parts = []
+            for item in results:
+                if item is None:
+                    break
+                if item:
+                    parts.append(item)
+            return "\n\n".join(parts)
+
         try:
             yield line({"type": "progress", "done": 0, "total": len(blocks)})
             async with httpx.AsyncClient() as client:
-                for i, block in enumerate(blocks):
-                    translated = await transcriber.translate_chunk(client, block, req.target)
-                    if translated:
-                        parts.append(translated)
-                    yield line({"type": "progress", "done": i + 1, "total": len(blocks)})
-            yield line({"type": "result", "text": "\n\n".join(parts), "language": req.target})
+                jobs = {
+                    i: partial(transcriber.translate_chunk, client, block, req.target)
+                    for i, block in enumerate(blocks)
+                }
+                done = 0
+                async for _ in _in_parallel(jobs, results):
+                    done += 1
+                    yield line({"type": "progress", "done": done, "total": len(blocks)})
+            yield line({"type": "result", "text": text_so_far(), "language": req.target})
         except GeminiError as exc:
             yield line(
                 {
@@ -253,7 +309,7 @@ async def translate(req: TranslateRequest):
                     "code": exc.code,
                     "detail": exc.message,
                     "retry_after": exc.retry_after,
-                    "partial_text": "\n\n".join(parts),
+                    "partial_text": text_so_far(),
                     "language": req.target,
                 }
             )
