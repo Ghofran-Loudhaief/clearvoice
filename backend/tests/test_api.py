@@ -92,3 +92,31 @@ def test_long_text_is_split_without_loss():
 def test_long_audio_is_cut_on_pauses():
     assert split_points(200, []) == []  # audio court : un seul morceau
     assert split_points(700, [295.0]) == [295.0, 595.0]  # coupe sur la pause proche de 5 min
+
+
+def test_video_audio_is_extracted_without_reencoding(tmp_path):
+    video = tmp_path / "reunion.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc=d=2:s=160x120:r=10",
+            "-f", "lavfi", "-i", "sine=frequency=330:duration=2",
+            "-c:v", "mpeg4", "-c:a", "aac", "-shortest", str(video),
+        ],
+        check=True,
+    )
+    with video.open("rb") as f:
+        res = client.post("/api/extract-audio", files={"file": ("reunion.mp4", f)})
+    assert res.status_code == 200
+    assert res.headers["content-type"] == "audio/mp4"  # piste AAC recopiée telle quelle
+
+
+def test_video_without_sound_is_refused(tmp_path):
+    video = tmp_path / "muet.mp4"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=d=1:s=160x120:r=10", "-c:v", "mpeg4", str(video)],
+        check=True,
+    )
+    with video.open("rb") as f:
+        res = client.post("/api/extract-audio", files={"file": ("muet.mp4", f)})
+    assert res.status_code == 422

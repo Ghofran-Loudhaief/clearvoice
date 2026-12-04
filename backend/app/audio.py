@@ -175,6 +175,43 @@ def to_mp3(src: Path, dst: Path) -> AudioInfo:
     return info
 
 
+def _audio_codec(path: Path) -> str:
+    res = _run(
+        [
+            settings.ffprobe, "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(path),
+        ],
+        timeout=120,
+    )
+    return res.stdout.strip().lower()
+
+
+def extract_audio(src: Path, workdir: Path) -> tuple[Path, AudioInfo, str]:
+    """Sort la piste son d'une vidéo. Renvoie (fichier, infos, type MIME).
+
+    Quand le son est déjà en AAC (cas des MP4/MOV), il est recopié tel quel :
+    c'est quasi instantané, sans perte de qualité, et cela ne demande presque
+    aucune puissance au serveur. Sinon, il est converti en MP3.
+    """
+    info = probe(src)
+    check_duration(info)
+    if _audio_codec(src) == "aac":
+        dst = workdir / "audio.m4a"
+        res = _run(
+            [
+                settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(src), "-vn", "-map", "0:a:0",
+                "-c:a", "copy", "-movflags", "+faststart", str(dst),
+            ]
+        )
+        if res.returncode == 0 and dst.exists() and dst.stat().st_size > 1024:
+            return dst, info, "audio/mp4"
+        dst.unlink(missing_ok=True)
+    dst = workdir / "audio.mp3"
+    to_mp3(src, dst)
+    return dst, info, "audio/mpeg"
+
+
 # --- Préparation pour la transcription -------------------------------------
 
 CHUNK_SECONDS = 300  # segments d'environ 5 minutes

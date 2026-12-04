@@ -74,9 +74,45 @@ export async function convertToMp3(blob: Blob, filename: string): Promise<Blob> 
 }
 
 /** Extrait le son d'une vidéo. La vidéo elle-même n'est pas conservée. */
-export async function extractAudio(file: File, signal?: AbortSignal): Promise<Blob> {
-  const res = await request('/api/extract-audio', { method: 'POST', body: form(file, file.name), signal })
-  return new Blob([await res.arrayBuffer()], { type: 'audio/mpeg' })
+export function extractAudio(
+  file: File,
+  onUpload: (percent: number) => void,
+): Promise<{ audio: Blob; extension: string }> {
+  // XMLHttpRequest plutôt que fetch : il indique l'avancement de l'envoi,
+  // indispensable pour une vidéo de plusieurs centaines de Mo.
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/extract-audio')
+    xhr.responseType = 'blob'
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onUpload(Math.round((event.loaded / event.total) * 100))
+    }
+    xhr.onerror = () =>
+      reject(new ApiError('L’envoi de la vidéo a été interrompu. Vérifiez votre connexion puis réessayez.', 'offline'))
+    xhr.ontimeout = xhr.onerror
+    xhr.onload = async () => {
+      const body = xhr.response as Blob
+      if (xhr.status >= 200 && xhr.status < 300) {
+        const type = body.type || 'audio/mpeg'
+        resolve({ audio: body, extension: type.includes('mp4') ? 'm4a' : 'mp3' })
+        return
+      }
+      let detail = ''
+      try {
+        detail = JSON.parse(await body.text()).detail
+      } catch {
+        /* réponse non JSON (coupure de l'hébergeur, par exemple) */
+      }
+      if (typeof detail !== 'string' || !detail) {
+        detail =
+          xhr.status === 413
+            ? 'Cette vidéo est trop volumineuse pour le serveur.'
+            : 'Le serveur n’a pas pu traiter cette vidéo (elle est peut-être trop lourde pour lui). Essayez une vidéo plus courte.'
+      }
+      reject(new ApiError(detail, String(xhr.status)))
+    }
+    xhr.send(form(file, file.name))
+  })
 }
 
 export async function summarize(

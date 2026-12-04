@@ -124,9 +124,9 @@ async def extract_audio(file: UploadFile = File(...)):
     workdir = Path(tempfile.mkdtemp(prefix="clearvoice_"))
     try:
         src = await _save_upload(file, workdir, video=True)
-        dst = workdir / "audio.mp3"
         try:
-            info = await audio.run_blocking(audio.to_mp3, src, dst)
+            dst, info, media_type = await audio.run_blocking(audio.extract_audio, src, workdir)
+            src.unlink(missing_ok=True)  # la vidéo n'est plus utile : on libère la place tout de suite
         except AudioError as exc:
             if "audio lisible" in str(exc):
                 raise AudioError("Cette vidéo ne contient pas de son exploitable.") from exc
@@ -136,7 +136,7 @@ async def extract_audio(file: UploadFile = File(...)):
         raise
     return FileResponse(
         dst,
-        media_type="audio/mpeg",
+        media_type=media_type,
         headers={"X-Audio-Duration": f"{info.duration:.3f}"},
         background=BackgroundTask(_cleanup, workdir),
     )

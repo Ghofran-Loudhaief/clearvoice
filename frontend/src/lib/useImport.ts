@@ -10,6 +10,7 @@ export function useImport() {
   const navigate = useNavigate()
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<false | 'audio' | 'video'>(false)
+  const [upload, setUpload] = useState(0)
   const [maxMb, setMaxMb] = useState(200)
   const [maxVideoMb, setMaxVideoMb] = useState(2000)
 
@@ -28,13 +29,14 @@ export function useImport() {
       setError(`Cette vidéo est trop volumineuse (maximum ${maxVideoMb} Mo).`)
       return
     }
+    setUpload(0)
     setBusy('video')
     try {
-      const audio = await extractAudio(file)
+      const { audio, extension } = await extractAudio(file, setUpload)
       const duration = await readDuration(audio)
       create({
         name: baseName(file.name),
-        fileName: `${baseName(file.name)}.mp3`,
+        fileName: `${baseName(file.name)}.${extension}`,
         origin: 'video',
         duration,
         original: audio,
@@ -74,6 +76,11 @@ export function useImport() {
     importFile,
     error,
     busy: Boolean(busy),
-    busyLabel: busy === 'video' ? 'Extraction du son de la vidéo…' : 'Lecture du fichier…',
+    busyLabel:
+      busy !== 'video'
+        ? 'Lecture du fichier…'
+        : upload < 100
+          ? `Envoi de la vidéo… ${upload} %`
+          : 'Extraction du son de la vidéo…',
   }
 }
