@@ -1,0 +1,313 @@
+"""API ClearVoice.
+
+Aucun fichier n'est conservé : chaque requête travaille dans un dossier
+temporaire supprimé dès la réponse envoyée.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.background import BackgroundTask
+
+from . import audio
+from .audio import AudioError
+from .config import settings
+from .gemini import GeminiError, split_text, transcriber
+
+app = FastAPI(title="ClearVoice", docs_url=None, redoc_url=None)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(settings.cors_origins),
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+ALLOWED_EXTENSIONS = {".wav", ".mp3", ".m4a", ".ogg"} | VIDEO_EXTENSIONS
+
+
+@app.exception_handler(AudioError)
+async def audio_error_handler(_, exc: AudioError):
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
+def _cleanup(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
+async def _save_upload(file: UploadFile, workdir: Path, video: bool = False) -> Path:
+    """Enregistre le fichier reçu dans le dossier temporaire, avec contrôle de type et de taille."""
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in (VIDEO_EXTENSIONS if video else ALLOWED_EXTENSIONS):
+        raise HTTPException(
+            415,
+            "Format non pris en charge. Utilisez une vidéo MP4, MOV, MKV ou WEBM."
+            if video
+            else "Format non pris en charge. Utilisez un fichier WAV, MP3 ou M4A.",
+        )
+    max_mb = settings.max_video_mb if video else settings.max_upload_mb
+    limit = max_mb * 1024 * 1024
+    dest = workdir / f"source{ext}"
+    size = 0
+    with dest.open("wb") as out:
+        while chunk := await file.read(1024 * 1024):
+            size += len(chunk)
+            if size > limit:
+                raise HTTPException(
+                    413, f"Ce fichier dépasse la taille maximale de {max_mb} Mo."
+                )
+            out.write(chunk)
+    if size == 0:
+        raise HTTPException(422, "Ce fichier est vide.")
+    return dest
+
+
+@app.get("/api/status")
+async def status():
+    return {
+        "ready": settings.ffmpeg_available,
+        "transcription_available": settings.gemini_configured,
+        "max_upload_mb": settings.max_upload_mb,
+        "max_video_mb": settings.max_video_mb,
+        "max_duration_minutes": settings.max_duration_minutes,
+    }
+
+
+@app.post("/api/denoise")
+async def denoise(file: UploadFile = File(...), strength: str = Form("balanced")):
+    """Nettoie l'audio en local et renvoie un fichier WAV. L'original n'est pas modifié."""
+    if strength not in audio.STRENGTH_MIX:
+        raise HTTPException(422, "Niveau de nettoyage inconnu.")
+    workdir = Path(tempfile.mkdtemp(prefix="clearvoice_"))
+    try:
+        src = await _save_upload(file, workdir)
+        dst = workdir / "clean.wav"
+        info = await audio.run_blocking(audio.denoise, src, dst, strength)
+    except BaseException:
+        _cleanup(workdir)
+        raise
+    return FileResponse(
+        dst,
+        media_type="audio/wav",
+        headers={"X-Audio-Duration": f"{info.duration:.3f}"},
+        background=BackgroundTask(_cleanup, workdir),
+    )
+
+
+@app.post("/api/convert")
+async def convert(file: UploadFile = File(...)):
+    """Convertit un audio en MP3 pour un téléchargement plus léger."""
+    workdir = Path(tempfile.mkdtemp(prefix="clearvoice_"))
+    try:
+        src = await _save_upload(file, workdir)
+        dst = workdir / "audio.mp3"
+        await audio.run_blocking(audio.to_mp3, src, dst)
+    except BaseException:
+        _cleanup(workdir)
+        raise
+    return FileResponse(dst, media_type="audio/mpeg", background=BackgroundTask(_cleanup, workdir))
+
+
+@app.post("/api/extract-audio")
+async def extract_audio(file: UploadFile = File(...)):
+    """Extrait le son d'une vidéo (réunion enregistrée, par exemple). La vidéo n'est pas conservée."""
+    workdir = Path(tempfile.mkdtemp(prefix="clearvoice_"))
+    try:
+        src = await _save_upload(file, workdir, video=True)
+        dst = workdir / "audio.mp3"
+        try:
+            info = await audio.run_blocking(audio.to_mp3, src, dst)
+        except AudioError as exc:
+            if "audio lisible" in str(exc):
+                raise AudioError("Cette vidéo ne contient pas de son exploitable.") from exc
+            raise
+    except BaseException:
+        _cleanup(workdir)
+        raise
+    return FileResponse(
+        dst,
+        media_type="audio/mpeg",
+        headers={"X-Audio-Duration": f"{info.duration:.3f}"},
+        background=BackgroundTask(_cleanup, workdir),
+    )
+
+
+@app.post("/api/transcribe")
+async def transcribe(file: UploadFile = File(...), language: str = Form("auto")):
+    """Transcrit l'audio avec Gemini. Appelé uniquement sur action explicite de l'utilisateur.
+
+    Réponse en flux NDJSON : lignes `progress`, puis une ligne `result` ou `error`.
+    """
+    if not settings.gemini_configured:
+        raise HTTPException(
+            503,
+            "La transcription n'est pas encore configurée : ajoutez GEMINI_API_KEY "
+            "dans le fichier backend/.env puis redémarrez le serveur.",
+        )
+    if language not in ("auto", "fr", "en", "ar"):
+        raise HTTPException(422, "Langue inconnue.")
+
+    workdir = Path(tempfile.mkdtemp(prefix="clearvoice_"))
+    try:
+        src = await _save_upload(file, workdir)
+        _, chunks = await audio.run_blocking(audio.prepare_for_transcription, src, workdir)
+        src.unlink(missing_ok=True)
+    except BaseException:
+        _cleanup(workdir)
+        raise
+
+    async def stream():
+        def line(payload: dict) -> bytes:
+            return (json.dumps(payload, ensure_ascii=False) + "\n").encode()
+
+        texts: list[str] = []
+        detected = ""
+        try:
+            yield line({"type": "progress", "done": 0, "total": len(chunks)})
+            async with httpx.AsyncClient() as client:
+                for i, chunk in enumerate(chunks):
+                    # Une fois la langue identifiée, on la conserve pour les segments suivants.
+                    lang = language if language != "auto" else (detected if detected in ("fr", "en", "ar") else "auto")
+                    text, found, _model = await transcriber.transcribe_chunk(client, chunk, lang)
+                    chunk.unlink(missing_ok=True)
+                    if text:
+                        texts.append(text)
+                    detected = detected or (language if language != "auto" else found)
+                    yield line({"type": "progress", "done": i + 1, "total": len(chunks)})
+            yield line({"type": "result", "text": "\n\n".join(texts), "language": detected})
+        except GeminiError as exc:
+            yield line(
+                {
+                    "type": "error",
+                    "code": exc.code,
+                    "detail": exc.message,
+                    "retry_after": exc.retry_after,
+                    # On ne perd pas ce qui a déjà été transcrit avant l'erreur.
+                    "partial_text": "\n\n".join(texts),
+                    "language": detected,
+                }
+            )
+        except Exception:
+            yield line({"type": "error", "code": "internal", "detail": "Une erreur inattendue est survenue."})
+        finally:
+            _cleanup(workdir)
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+MAX_TRANSLATE_CHARS = 200_000
+
+
+class TranslateRequest(BaseModel):
+    text: str
+    target: str
+
+
+@app.post("/api/translate")
+async def translate(req: TranslateRequest):
+    """Traduit une transcription avec Gemini. Appelé uniquement sur action de l'utilisateur."""
+    if not settings.gemini_configured:
+        raise HTTPException(
+            503,
+            "La traduction n'est pas encore configurée : ajoutez GEMINI_API_KEY "
+            "dans le fichier backend/.env puis redémarrez le serveur.",
+        )
+    if req.target not in ("fr", "en", "ar"):
+        raise HTTPException(422, "Langue inconnue.")
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(422, "Il n'y a pas de texte à traduire.")
+    if len(text) > MAX_TRANSLATE_CHARS:
+        raise HTTPException(413, "Ce texte est trop long pour être traduit en une fois.")
+
+    parts: list[str] = []
+    try:
+        async with httpx.AsyncClient() as client:
+            for block in split_text(text):
+                parts.append(await transcriber.translate_chunk(client, block, req.target))
+    except GeminiError as exc:
+        status = {"quota": 429, "invalid_key": 401}.get(exc.code, 502)
+        raise HTTPException(status, exc.message) from exc
+    return {"text": "\n\n".join(p for p in parts if p), "language": req.target}
+
+
+MAX_NOTES_CHARS = 400_000
+
+
+class NotesRequest(BaseModel):
+    text: str
+    language: str = "auto"
+
+
+@app.post("/api/summarize")
+async def summarize(req: NotesRequest):
+    """Rédige des notes de réunion à partir d'une transcription. Sur action de l'utilisateur uniquement."""
+    if not settings.gemini_configured:
+        raise HTTPException(
+            503,
+            "Les notes ne sont pas encore configurées : ajoutez GEMINI_API_KEY "
+            "dans le fichier backend/.env puis redémarrez le serveur.",
+        )
+    if req.language not in ("auto", "fr", "en", "ar"):
+        raise HTTPException(422, "Langue inconnue.")
+    text = req.text.strip()
+    if len(text) < 40:
+        raise HTTPException(422, "Le texte est trop court pour en tirer des notes.")
+    if len(text) > MAX_NOTES_CHARS:
+        raise HTTPException(413, "Ce texte est trop long pour être résumé en une fois.")
+    try:
+        async with httpx.AsyncClient() as client:
+            notes, language = await transcriber.summarize(client, text, req.language)
+    except GeminiError as exc:
+        status = {"quota": 429, "invalid_key": 401}.get(exc.code, 502)
+        raise HTTPException(status, exc.message) from exc
+    return {"text": notes, "language": language}
+
+
+class PdfRequest(BaseModel):
+    title: str
+    text: str
+    heading: str = "Notes de réunion"
+
+
+@app.post("/api/export-pdf")
+async def export_pdf(req: PdfRequest):
+    """Met en page un texte (notes de réunion) en PDF. Tout est fait en local."""
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(422, "Il n'y a pas de texte à exporter.")
+    if len(text) > MAX_NOTES_CHARS:
+        raise HTTPException(413, "Ce texte est trop long pour être exporté en PDF.")
+    from .pdf import notes_pdf  # import tardif : le reste de l'application marche sans ce module
+
+    try:
+        data = await audio.run_blocking(
+            notes_pdf, req.title.strip()[:200] or "ClearVoice", req.heading.strip()[:80], text
+        )
+    except Exception as exc:
+        raise HTTPException(500, "La création du PDF a échoué.") from exc
+    return Response(data, media_type="application/pdf")
+
+
+# En production, le backend sert aussi l'interface compilée (frontend/dist).
+if settings.frontend_dist.is_dir():
+    assets = settings.frontend_dist / "assets"
+    if assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def spa(path: str):
+        candidate = (settings.frontend_dist / path).resolve()
+        if path and candidate.is_file() and settings.frontend_dist.resolve() in candidate.parents:
+            return FileResponse(candidate)
+        return FileResponse(settings.frontend_dist / "index.html")
