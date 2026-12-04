@@ -1,84 +1,26 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowRight, FileAudio, Mic, Upload, X } from 'lucide-react'
 import { AudioPlayer } from '../components/AudioPlayer'
 import Dropzone from '../components/Dropzone'
 import Recorder from '../components/Recorder'
 import { Button, Card, Notice, PageHeader } from '../components/ui'
-import { ApiError, extractAudio, getStatus } from '../lib/api'
-import { baseName, formatTime, isAcceptedFile, isVideoFile, readDuration } from '../lib/audio'
+import { formatTime } from '../lib/audio'
 import { useObjectUrl, useSessions } from '../lib/store'
+import { useImport } from '../lib/useImport'
 import type { Recording } from '../lib/useRecorder'
 
 export default function Studio() {
   const { current, create, close } = useSessions()
   const navigate = useNavigate()
   const [params] = useSearchParams()
-  const [error, setError] = useState<string | null>(null)
-  const [busy, setBusy] = useState<false | 'audio' | 'video'>(false)
-  const [maxMb, setMaxMb] = useState(200)
-  const [maxVideoMb, setMaxVideoMb] = useState(2000)
+  const { importFile, error, busy, busyLabel } = useImport()
   const recorderRef = useRef<HTMLDivElement>(null)
   const currentUrl = useObjectUrl(current?.original)
 
   useEffect(() => {
-    getStatus()
-      .then((status) => {
-        setMaxMb(status.max_upload_mb)
-        if (status.max_video_mb) setMaxVideoMb(status.max_video_mb)
-      })
-      .catch(() => {})
-  }, [])
-
-  useEffect(() => {
     if (params.get('mode') === 'micro') recorderRef.current?.scrollIntoView({ block: 'center' })
   }, [params])
-
-  const importFile = async (file: File) => {
-    setError(null)
-    if (isVideoFile(file)) {
-      await importVideo(file)
-      return
-    }
-    if (!isAcceptedFile(file)) {
-      setError('Ce format n’est pas pris en charge. Choisissez un audio (WAV, MP3, M4A) ou une vidéo (MP4, MOV, MKV, WEBM).')
-      return
-    }
-    if (file.size > maxMb * 1024 * 1024) {
-      setError(`Ce fichier est trop volumineux (maximum ${maxMb} Mo).`)
-      return
-    }
-    setBusy('audio')
-    const duration = await readDuration(file)
-    setBusy(false)
-    create({ name: baseName(file.name), fileName: file.name, origin: 'import', duration, original: file })
-    navigate('/nettoyage')
-  }
-
-  // Vidéo de réunion : on n'en garde que le son, la vidéo n'est pas conservée.
-  const importVideo = async (file: File) => {
-    if (file.size > maxVideoMb * 1024 * 1024) {
-      setError(`Cette vidéo est trop volumineuse (maximum ${maxVideoMb} Mo).`)
-      return
-    }
-    setBusy('video')
-    try {
-      const audio = await extractAudio(file)
-      const duration = await readDuration(audio)
-      create({
-        name: baseName(file.name),
-        fileName: `${baseName(file.name)}.mp3`,
-        origin: 'video',
-        duration,
-        original: audio,
-      })
-      navigate('/nettoyage')
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Impossible de lire cette vidéo. Réessayez.')
-    } finally {
-      setBusy(false)
-    }
-  }
 
   const useRecording = (recording: Recording) => {
     const stamp = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }).format(new Date())
@@ -140,11 +82,7 @@ export default function Studio() {
           </h2>
           <p className="mb-5 mt-1 text-sm text-slate-500">Depuis votre ordinateur ou votre téléphone.</p>
           <div className="flex-1">
-            <Dropzone
-              onFile={importFile}
-              busy={Boolean(busy)}
-              busyLabel={busy === 'video' ? 'Extraction du son de la vidéo…' : 'Lecture du fichier…'}
-            />
+            <Dropzone onFile={importFile} busy={busy} busyLabel={busyLabel} />
           </div>
         </Card>
 

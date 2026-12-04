@@ -37,7 +37,16 @@ async def generate(model_call: str, request: Request):
     model = model_call.split(":")[0]
     body = await request.json()
     key = request.headers.get("x-goog-api-key")
-    audio = base64.b64decode(body["contents"][0]["parts"][0]["inlineData"]["data"])
+    first = body["contents"][0]["parts"][0]
+    if "inlineData" not in first:  # demande de traduction (texte seul)
+        calls.append({"model": model, "prompt": first["text"][:60]})
+        if key == "quota":
+            return JSONResponse({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}}, 429)
+        if model == "gemini-9.9-flash":
+            return JSONResponse({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "limit: 0"}}, 429)
+        text = json.dumps({"language": "xx", "text": "[trad] " + first["text"].split("\n\n", 1)[1]})
+        return {"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}]}
+    audio = base64.b64decode(first["inlineData"]["data"])
     calls.append({"model": model, "bytes": len(audio), "prompt": body["contents"][0]["parts"][1]["text"]})
     if key == "quota":
         return JSONResponse(

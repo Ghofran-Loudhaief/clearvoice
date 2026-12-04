@@ -1,0 +1,92 @@
+# Intégration continue (CI) : à chaque envoi de code, GitHub vérifie que tout fonctionne.
+# Déploiement continu (CD) : si tout est vert sur la branche main, le site est mis à jour.
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  interface:
+    name: Interface (compilation)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build # vérifie aussi les types TypeScript
+
+  serveur:
+    name: Serveur (tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -v
+
+  image:
+    name: Image Docker
+    needs: [interface, serveur]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t clearvoice .
+      - name: L'image démarre et répond
+        run: |
+          docker run -d --name clearvoice -p 7860:7860 clearvoice
+          for i in $(seq 1 20); do
+            curl -fs http://localhost:7860/api/status && exit 0
+            sleep 1
+          done
+          docker logs clearvoice
+          exit 1
+
+  deploiement:
+    name: Mise en ligne (Hugging Face)
+    needs: image
+    # Uniquement sur main, et seulement une fois le Space configuré (variable HF_SPACE).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.HF_SPACE != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # historique complet, nécessaire pour pousser vers le Space
+      - name: Envoyer le code au Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ vars.HF_SPACE }} # exemple : monpseudo/clearvoice
+        run: git push --force "https://user:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE}" HEAD:main
+
+  deploiement-render:
+    name: Mise en ligne (Render)
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Demander à Render de redéployer
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK" ]; then
+            echo "Secret RENDER_DEPLOY_HOOK absent : étape ignorée."
+            exit 0
+          fi
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK" > /dev/null
+          echo "Redéploiement demandé à Render."

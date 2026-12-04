@@ -1,3 +1,13 @@
+---
+title: ClearVoice
+emoji: 🎙️
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # ClearVoice
 
 **Votre voix, plus claire.** — Supprimez les bruits de fond d'un enregistrement,
@@ -83,6 +93,27 @@ cd ../backend && uvicorn app.main:app --port 8000
 Le backend sert alors l'interface sur <http://localhost:8000>.
 Pour enregistrer au micro depuis un autre appareil, le site doit être servi en HTTPS
 (exigence des navigateurs ; `localhost` est exempté).
+
+## Mise en ligne gratuite (Docker)
+
+Le `Dockerfile` à la racine construit une image unique (interface + serveur + FFmpeg).
+Sur Hugging Face Spaces : créez un Space de type **Docker**, déposez-y tous les fichiers du
+projet, puis ajoutez `GEMINI_API_KEY` dans *Settings → Variables and secrets* (en **Secret**).
+L'en-tête au début de ce README sert à configurer le Space. Ne déposez jamais le fichier `.env`.
+
+## Tests et CI/CD (GitHub Actions)
+
+```bash
+cd backend
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest
+```
+
+Le fichier `.github/workflows/ci-cd.yml` lance à chaque envoi de code : la compilation de
+l'interface, les tests du serveur, puis la construction de l'image Docker. Sur la branche
+`main`, si tout réussit et que la variable `HF_SPACE` et le secret `HF_TOKEN` sont définis
+dans le dépôt GitHub, le code est envoyé au Space Hugging Face, qui se reconstruit tout seul.
+Pour Render, définissez à la place le secret `RENDER_DEPLOY_HOOK` (adresse du « Deploy Hook » du service).
 
 ## Confidentialité
 
