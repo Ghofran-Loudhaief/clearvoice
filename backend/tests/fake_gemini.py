@@ -69,6 +69,31 @@ async def generate(model_call: str, request: Request):
     return {"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}]}
 
 
+@app.post("/openai/v1/audio/transcriptions")
+async def whisper(request: Request):
+    """Faux Whisper (Groq), pour tester la transcription rapide."""
+    form = await request.form()
+    await asyncio.sleep(float(os.getenv("FAKE_DELAY", "0")))
+    if request.headers.get("authorization") == "Bearer quota":
+        return JSONResponse({"error": {"message": "Rate limit reached"}}, 429, headers={"retry-after": "30"})
+    audio = await form["file"].read()
+    calls.append({"model": form["model"], "bytes": len(audio), "language": form.get("language")})
+    return {"text": f"[whisper] segment {len(calls)} ({len(audio)} octets)", "language": "french"}
+
+
+@app.post("/openai/v1/chat/completions")
+async def chat(request: Request):
+    """Faux modèle de texte (Groq), secours de la traduction et des notes."""
+    body = await request.json()
+    if body["model"] == "introuvable":
+        return JSONResponse({"error": {"message": "model not found"}}, 404)
+    if body["model"] == "sans-json" and "response_format" in body:
+        return JSONResponse({"error": {"message": "json mode not supported"}}, 400)
+    calls.append({"model": body["model"], "prompt": body["messages"][1]["content"][:60]})
+    text = json.dumps({"language": "xx", "text": "[groq] " + body["messages"][1]["content"].split("\n\n", 1)[1]})
+    return {"choices": [{"message": {"role": "assistant", "content": text}}]}
+
+
 @app.get("/calls")
 async def get_calls():
     return calls

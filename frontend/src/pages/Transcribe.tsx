@@ -22,6 +22,7 @@ const LANGUAGES: { value: Language; label: string }[] = [
 export default function Transcribe() {
   const { current, update, ready } = useSessions()
   const [available, setAvailable] = useState<boolean | null>(null)
+  const [provider, setProvider] = useState<'gemini' | 'groq'>('gemini')
   const [source, setSource] = useState<Source>('original')
   const [language, setLanguage] = useState<Language>('auto')
   const [working, setWorking] = useState(false)
@@ -52,7 +53,10 @@ export default function Transcribe() {
 
   useEffect(() => {
     getStatus()
-      .then((status) => setAvailable(status.transcription_available))
+      .then((status) => {
+        setAvailable(status.transcription_available)
+        setProvider(status.transcription_provider ?? 'gemini')
+      })
       .catch(() => setAvailable(null))
   }, [])
 
@@ -238,9 +242,9 @@ export default function Transcribe() {
 
               <div className="mt-6">
                 <Notice>
-                  En cliquant sur « Transcrire », cet audio sera envoyé à Google Gemini pour être converti en
-                  texte. Avec l’offre gratuite de Gemini, Google peut utiliser les contenus envoyés pour
-                  améliorer ses services : évitez les enregistrements confidentiels.
+                  {provider === 'groq'
+                    ? 'En cliquant sur « Transcrire », cet audio sera envoyé au service de transcription Groq (modèle Whisper) pour être converti en texte. Évitez les enregistrements confidentiels.'
+                    : 'En cliquant sur « Transcrire », cet audio sera envoyé à Google Gemini pour être converti en texte. Avec l’offre gratuite de Gemini, Google peut utiliser les contenus envoyés pour améliorer ses services : évitez les enregistrements confidentiels.'}
                 </Notice>
               </div>
 

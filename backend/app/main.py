@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from . import audio
+from . import audio, groq
 from .audio import AudioError
 from .config import settings
 from .gemini import GeminiError, split_text, transcriber
@@ -80,7 +80,8 @@ async def _save_upload(file: UploadFile, workdir: Path, video: bool = False) -> 
 async def status():
     return {
         "ready": settings.ffmpeg_available,
-        "transcription_available": settings.gemini_configured,
+        "transcription_available": settings.gemini_configured or settings.groq_configured,
+        "transcription_provider": "groq" if settings.groq_configured else "gemini",
         "max_upload_mb": settings.max_upload_mb,
         "max_video_mb": settings.max_video_mb,
         "max_duration_minutes": settings.max_duration_minutes,
@@ -169,13 +170,45 @@ async def _in_parallel(jobs: dict, results: list):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def _transcribe_chunk(client: httpx.AsyncClient, chunk: Path, language: str):
+    """Whisper (Groq) si une clé est fournie, sinon Gemini ; Gemini sert aussi de secours."""
+    if settings.groq_configured:
+        try:
+            return await groq.transcribe_chunk(client, chunk, language)
+        except GeminiError:
+            if not settings.gemini_configured:
+                raise
+    return await transcriber.transcribe_chunk(client, chunk, language)
+
+
+async def _translate_chunk(client: httpx.AsyncClient, text: str, target: str) -> str:
+    """Gemini d'abord ; s'il est indisponible (quota…), le modèle de texte de Groq prend le relais."""
+    if settings.gemini_configured:
+        try:
+            return await transcriber.translate_chunk(client, text, target)
+        except GeminiError:
+            if not settings.groq_configured:
+                raise
+    return await groq.translate_chunk(client, text, target)
+
+
+async def _summarize(client: httpx.AsyncClient, text: str, language: str) -> tuple[str, str]:
+    if settings.gemini_configured:
+        try:
+            return await transcriber.summarize(client, text, language)
+        except GeminiError:
+            if not settings.groq_configured:
+                raise
+    return await groq.summarize(client, text, language)
+
+
 @app.post("/api/transcribe")
 async def transcribe(file: UploadFile = File(...), language: str = Form("auto")):
     """Transcrit l'audio avec Gemini. Appelé uniquement sur action explicite de l'utilisateur.
 
     Réponse en flux NDJSON : lignes `progress`, puis une ligne `result` ou `error`.
     """
-    if not settings.gemini_configured:
+    if not (settings.gemini_configured or settings.groq_configured):
         raise HTTPException(
             503,
             "La transcription n'est pas encore configurée : ajoutez GEMINI_API_KEY "
@@ -216,13 +249,13 @@ async def transcribe(file: UploadFile = File(...), language: str = Form("auto"))
                 done = 0
                 if language == "auto" and chunks:
                     # Le premier segment sert à identifier la langue, conservée pour les suivants.
-                    results[0] = await transcriber.transcribe_chunk(client, chunks[0], "auto")
+                    results[0] = await _transcribe_chunk(client, chunks[0], "auto")
                     detected = results[0][1]
                     done = 1
                     yield line({"type": "progress", "done": done, "total": len(chunks)})
                 lang = detected if detected in ("fr", "en", "ar") else "auto"
                 jobs = {
-                    i: partial(transcriber.transcribe_chunk, client, chunks[i], lang)
+                    i: partial(_transcribe_chunk, client, chunks[i], lang)
                     for i in range(done, len(chunks))
                 }
                 # Les segments restants sont envoyés à plusieurs en même temps.
@@ -261,7 +294,7 @@ class TranslateRequest(BaseModel):
 @app.post("/api/translate")
 async def translate(req: TranslateRequest):
     """Traduit une transcription avec Gemini. Appelé uniquement sur action de l'utilisateur."""
-    if not settings.gemini_configured:
+    if not (settings.gemini_configured or settings.groq_configured):
         raise HTTPException(
             503,
             "La traduction n'est pas encore configurée : ajoutez GEMINI_API_KEY "
@@ -296,7 +329,7 @@ async def translate(req: TranslateRequest):
             yield line({"type": "progress", "done": 0, "total": len(blocks)})
             async with httpx.AsyncClient() as client:
                 jobs = {
-                    i: partial(transcriber.translate_chunk, client, block, req.target)
+                    i: partial(_translate_chunk, client, block, req.target)
                     for i, block in enumerate(blocks)
                 }
                 done = 0
@@ -332,7 +365,7 @@ class NotesRequest(BaseModel):
 @app.post("/api/summarize")
 async def summarize(req: NotesRequest):
     """Rédige des notes de réunion à partir d'une transcription. Sur action de l'utilisateur uniquement."""
-    if not settings.gemini_configured:
+    if not (settings.gemini_configured or settings.groq_configured):
         raise HTTPException(
             503,
             "Les notes ne sont pas encore configurées : ajoutez GEMINI_API_KEY "
@@ -347,7 +380,7 @@ async def summarize(req: NotesRequest):
         raise HTTPException(413, "Ce texte est trop long pour être résumé en une fois.")
     try:
         async with httpx.AsyncClient() as client:
-            notes, language = await transcriber.summarize(client, text, req.language)
+            notes, language = await _summarize(client, text, req.language)
     except GeminiError as exc:
         status = {"quota": 429, "invalid_key": 401}.get(exc.code, 502)
         raise HTTPException(status, exc.message) from exc

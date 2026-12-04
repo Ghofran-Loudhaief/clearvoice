@@ -6,6 +6,7 @@ export type Language = 'auto' | 'fr' | 'en' | 'ar'
 export interface ServerStatus {
   ready: boolean
   transcription_available: boolean
+  transcription_provider?: 'gemini' | 'groq'
   max_upload_mb: number
   max_video_mb: number
   max_duration_minutes: number

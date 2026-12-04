@@ -28,6 +28,18 @@ class Settings:
             os.getenv("GEMINI_API_BASE", "") or "https://generativelanguage.googleapis.com"
         ).rstrip("/")
     )
+    # Facultatif : transcription rapide avec Whisper chez Groq (offre gratuite).
+    groq_api_key: str = field(default_factory=lambda: os.getenv("GROQ_API_KEY", "").strip())
+    groq_model: str = field(
+        default_factory=lambda: (os.getenv("GROQ_MODEL", "") or "whisper-large-v3-turbo").strip()
+    )
+    # Modèles de texte de secours (traduction, notes), essayés dans l'ordre quand Gemini est indisponible.
+    groq_text_model: str = field(
+        default_factory=lambda: (os.getenv("GROQ_TEXT_MODEL", "") or "openai/gpt-oss-120b,openai/gpt-oss-20b").strip()
+    )
+    groq_api_base: str = field(
+        default_factory=lambda: (os.getenv("GROQ_API_BASE", "") or "https://api.groq.com/openai/v1").rstrip("/")
+    )
     # Nombre d'appels Gemini envoyés en même temps (segments audio, blocs de texte).
     gemini_parallel: int = field(default_factory=lambda: max(1, min(_int("GEMINI_PARALLEL", 3), 8)))
     max_upload_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_MB", 200))
@@ -50,6 +62,10 @@ class Settings:
     @property
     def gemini_configured(self) -> bool:
         return bool(self.gemini_api_key)
+
+    @property
+    def groq_configured(self) -> bool:
+        return bool(self.groq_api_key)
 
     @property
     def ffmpeg_available(self) -> bool:
