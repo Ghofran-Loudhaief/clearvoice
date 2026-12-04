@@ -75,7 +75,8 @@ export async function convertToMp3(blob: Blob, filename: string): Promise<Blob> 
 
 /** Extrait le son d'une vidéo. La vidéo elle-même n'est pas conservée. */
 export function extractAudio(
-  file: File,
+  file: Blob,
+  fileName: string,
   onUpload: (percent: number) => void,
 ): Promise<{ audio: Blob; extension: string }> {
   // XMLHttpRequest plutôt que fetch : il indique l'avancement de l'envoi,
@@ -111,7 +112,7 @@ export function extractAudio(
       }
       reject(new ApiError(detail, String(xhr.status)))
     }
-    xhr.send(form(file, file.name))
+    xhr.send(form(file, fileName))
   })
 }
 

@@ -4,12 +4,15 @@ import { useNavigate } from 'react-router-dom'
 import { ApiError, extractAudio, getStatus } from './api'
 import { baseName, isAcceptedFile, isVideoFile, readDuration } from './audio'
 import { useSessions } from './store'
+import { extractAacFromVideo } from './videoAudio'
 
 export function useImport() {
   const { create } = useSessions()
   const navigate = useNavigate()
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<false | 'audio' | 'video'>(false)
+  const [stage, setStage] = useState<'read' | 'send'>('send')
+  const [sound, setSound] = useState(false)
   const [upload, setUpload] = useState(0)
   const [maxMb, setMaxMb] = useState(200)
   const [maxVideoMb, setMaxVideoMb] = useState(2000)
@@ -30,9 +33,19 @@ export function useImport() {
       return
     }
     setUpload(0)
+    setStage('read')
+    setSound(false)
     setBusy('video')
     try {
-      const { audio, extension } = await extractAudio(file, setUpload)
+      // On récupère d'abord le son sur cet appareil : il est bien plus léger que la vidéo.
+      // Si ce n'est pas possible (format particulier), la vidéo entière est envoyée.
+      const local = await extractAacFromVideo(file, setUpload)
+      setUpload(0)
+      setSound(Boolean(local))
+      setStage('send')
+      const { audio, extension } = local
+        ? await extractAudio(local, `${baseName(file.name)}.aac`, setUpload)
+        : await extractAudio(file, file.name, setUpload)
       const duration = await readDuration(audio)
       create({
         name: baseName(file.name),
@@ -79,8 +92,10 @@ export function useImport() {
     busyLabel:
       busy !== 'video'
         ? 'Lecture du fichier…'
-        : upload < 100
-          ? `Envoi de la vidéo… ${upload} %`
-          : 'Extraction du son de la vidéo…',
+        : stage === 'read'
+          ? `Lecture du son de la vidéo… ${upload} %`
+          : upload < 100
+            ? `${sound ? 'Envoi du son' : 'Envoi de la vidéo'}… ${upload} %`
+            : 'Préparation du son…',
   }
 }

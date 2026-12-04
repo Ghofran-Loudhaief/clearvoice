@@ -120,3 +120,20 @@ def test_video_without_sound_is_refused(tmp_path):
     with video.open("rb") as f:
         res = client.post("/api/extract-audio", files={"file": ("muet.mp4", f)})
     assert res.status_code == 422
+
+
+def test_sound_extracted_by_the_browser_is_accepted(tmp_path):
+    # Le navigateur n'envoie que le son de la vidéo (AAC brut) : le serveur le range en M4A.
+    sound = tmp_path / "reunion.aac"
+    subprocess.run(
+        [
+            "ffmpeg", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=330:duration=2",
+            "-c:a", "aac", "-f", "adts", str(sound),
+        ],
+        check=True,
+    )
+    with sound.open("rb") as f:
+        res = client.post("/api/extract-audio", files={"file": ("reunion.aac", f)})
+    assert res.status_code == 200
+    assert res.headers["content-type"] == "audio/mp4"

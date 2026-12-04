@@ -36,6 +36,8 @@ app.add_middleware(
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 ALLOWED_EXTENSIONS = {".wav", ".mp3", ".m4a", ".ogg"} | VIDEO_EXTENSIONS
+# Le navigateur peut envoyer seulement le son de la vidéo (.aac), bien plus léger.
+EXTRACT_EXTENSIONS = VIDEO_EXTENSIONS | {".aac"}
 
 
 @app.exception_handler(AudioError)
@@ -50,7 +52,7 @@ def _cleanup(path: Path) -> None:
 async def _save_upload(file: UploadFile, workdir: Path, video: bool = False) -> Path:
     """Enregistre le fichier reçu dans le dossier temporaire, avec contrôle de type et de taille."""
     ext = Path(file.filename or "").suffix.lower()
-    if ext not in (VIDEO_EXTENSIONS if video else ALLOWED_EXTENSIONS):
+    if ext not in (EXTRACT_EXTENSIONS if video else ALLOWED_EXTENSIONS):
         raise HTTPException(
             415,
             "Format non pris en charge. Utilisez une vidéo MP4, MOV, MKV ou WEBM."
