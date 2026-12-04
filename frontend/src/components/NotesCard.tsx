@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, Copy, Download, FileDown, NotebookPen } from 'lucide-react'
-import { Button, Card, Notice } from './ui'
+import { Button, Card, Notice, ProgressBar } from './ui'
 import { ApiError, exportPdf, summarize } from '../lib/api'
 import type { Language } from '../lib/api'
 import { downloadBlob } from '../lib/audio'
 import type { Translation } from '../lib/store'
+import { useProgress } from '../lib/useProgress'
 
 const LANGUAGES: { value: Language; label: string }[] = [
   { value: 'auto', label: 'Langue de l’audio' },
@@ -33,6 +34,9 @@ export default function NotesCard({
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const resultRef = useRef<HTMLTextAreaElement>(null)
+  // Une seule étape côté Gemini : l'avancement suit le temps habituel pour un texte de cette longueur.
+  const percent = useProgress({ active: working, done: 0, total: 1, stepSeconds: 7 + sourceText.length / 5000 })
   const abortRef = useRef<AbortController | null>(null)
   const saveTimer = useRef<number | undefined>(undefined)
 
@@ -60,6 +64,7 @@ export default function NotesCard({
       } else {
         setText(result.text)
         onChange({ text: result.text, language: result.language, updatedAt: Date.now() })
+        window.setTimeout(() => resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 80)
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return
@@ -124,15 +129,19 @@ export default function NotesCard({
             </option>
           ))}
         </select>
-        <Button icon={NotebookPen} onClick={run} loading={working} disabled={disabled}>
-          {working ? 'Rédaction en cours…' : notes ? 'Rédiger à nouveau' : 'Générer les notes'}
+        <Button icon={NotebookPen} onClick={run} disabled={disabled || working}>
+          {notes ? 'Rédiger à nouveau' : 'Générer les notes'}
         </Button>
-        {working && (
-          <Button variant="ghost" onClick={() => abortRef.current?.abort()}>
-            Annuler
-          </Button>
-        )}
       </div>
+      {working && (
+        <div className="mt-4 rounded-xl border border-line bg-slate-50/60 p-4">
+          <ProgressBar
+            percent={percent}
+            label={percent < 30 ? 'Lecture de la transcription…' : 'Rédaction des notes…'}
+            onCancel={() => abortRef.current?.abort()}
+          />
+        </div>
+      )}
 
       {error && (
         <div className="mt-4">
@@ -140,9 +149,10 @@ export default function NotesCard({
         </div>
       )}
 
-      {notes && (
+      {notes && !working && (
         <>
           <textarea
+            ref={resultRef}
             dir="auto"
             value={text}
             onChange={(event) => edit(event.target.value)}

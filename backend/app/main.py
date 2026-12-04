@@ -230,15 +230,37 @@ async def translate(req: TranslateRequest):
     if len(text) > MAX_TRANSLATE_CHARS:
         raise HTTPException(413, "Ce texte est trop long pour être traduit en une fois.")
 
-    parts: list[str] = []
-    try:
-        async with httpx.AsyncClient() as client:
-            for block in split_text(text):
-                parts.append(await transcriber.translate_chunk(client, block, req.target))
-    except GeminiError as exc:
-        status = {"quota": 429, "invalid_key": 401}.get(exc.code, 502)
-        raise HTTPException(status, exc.message) from exc
-    return {"text": "\n\n".join(p for p in parts if p), "language": req.target}
+    blocks = split_text(text)
+
+    async def stream():
+        def line(payload: dict) -> bytes:
+            return (json.dumps(payload, ensure_ascii=False) + "\n").encode()
+
+        parts: list[str] = []
+        try:
+            yield line({"type": "progress", "done": 0, "total": len(blocks)})
+            async with httpx.AsyncClient() as client:
+                for i, block in enumerate(blocks):
+                    translated = await transcriber.translate_chunk(client, block, req.target)
+                    if translated:
+                        parts.append(translated)
+                    yield line({"type": "progress", "done": i + 1, "total": len(blocks)})
+            yield line({"type": "result", "text": "\n\n".join(parts), "language": req.target})
+        except GeminiError as exc:
+            yield line(
+                {
+                    "type": "error",
+                    "code": exc.code,
+                    "detail": exc.message,
+                    "retry_after": exc.retry_after,
+                    "partial_text": "\n\n".join(parts),
+                    "language": req.target,
+                }
+            )
+        except Exception:
+            yield line({"type": "error", "code": "internal", "detail": "Une erreur inattendue est survenue."})
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
 
 
 MAX_NOTES_CHARS = 400_000

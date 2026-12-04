@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Check, Copy, Download, FileText, Languages, RotateCcw } from 'lucide-react'
-import { Button, Card, EmptyState, Notice, PageHeader, Segmented } from '../components/ui'
+import { Button, Card, EmptyState, Notice, PageHeader, ProgressBar, Segmented } from '../components/ui'
 import { ApiError, getStatus, transcribe } from '../lib/api'
 import type { Language } from '../lib/api'
 import { downloadBlob, languageName } from '../lib/audio'
 import { useSessions } from '../lib/store'
+import { useProgress } from '../lib/useProgress'
 import TranslationCard from '../components/TranslationCard'
 import NotesCard from '../components/NotesCard'
 
@@ -25,12 +26,29 @@ export default function Transcribe() {
   const [language, setLanguage] = useState<Language>('auto')
   const [working, setWorking] = useState(false)
   const [progress, setProgress] = useState({ done: 0, total: 0 })
+  const [upload, setUpload] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [text, setText] = useState('')
   const [copied, setCopied] = useState(false)
   const [redo, setRedo] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
   const saveTimer = useRef<number | undefined>(undefined)
+
+  // Avancement : l'envoi du fichier compte pour 15 %, la transcription pour le reste.
+  const parts = Math.max(1, progress.total)
+  const partSeconds = 8 + ((current?.duration ?? 0) / parts) * 0.1
+  // Pendant la préparation (découpage côté serveur), on reste à 15 % : le compteur ne recule jamais.
+  const transcribing = working && upload >= 100 && progress.total > 0
+  const worked = useProgress({ active: transcribing, done: progress.done, total: parts, from: 15, to: 100, stepSeconds: partSeconds })
+  const percent = transcribing ? worked : Math.round(upload * 0.15)
+  const stage =
+    upload < 100
+      ? 'Envoi de l’audio…'
+      : progress.total === 0
+        ? 'Préparation de l’audio…'
+        : progress.total > 1
+          ? `Transcription · partie ${Math.min(progress.done + 1, progress.total)} sur ${progress.total}`
+          : 'Transcription en cours…'
 
   useEffect(() => {
     getStatus()
@@ -78,6 +96,7 @@ export default function Transcribe() {
     setError(null)
     setWorking(true)
     setProgress({ done: 0, total: 0 })
+    setUpload(0)
     const controller = new AbortController()
     abortRef.current = controller
     const useCleaned = source === 'cleaned' && current.cleaned
@@ -98,7 +117,7 @@ export default function Transcribe() {
         blob,
         fileName,
         language,
-        (done, total) => setProgress({ done, total }),
+        { onUpload: setUpload, onProgress: (done, total) => setProgress({ done, total }) },
         controller.signal,
       )
       if (!result.text.trim()) {
@@ -142,7 +161,6 @@ export default function Transcribe() {
   }
 
   const words = text.trim() ? text.trim().split(/\s+/).length : 0
-  const percent = progress.total ? Math.round((progress.done / progress.total) * 100) : 0
 
   return (
     <div className="animate-rise">
@@ -160,31 +178,17 @@ export default function Transcribe() {
 
         {working ? (
           <Card className="p-6 sm:p-8">
-            <div className="flex flex-col items-center text-center">
-              <span className="flex size-12 items-center justify-center rounded-2xl bg-brand-50 text-brand-600">
-                <Languages className="size-6 animate-pulse" aria-hidden />
+            <div className="flex items-center gap-3">
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-brand-50 text-brand-600">
+                <Languages className="size-5 animate-pulse" aria-hidden />
               </span>
-              <p className="mt-4 text-base font-semibold text-slate-900" role="status">
-                Transcription en cours…
-              </p>
-              <p className="mt-1 text-sm text-slate-500">
-                {progress.total > 1
-                  ? `Partie ${Math.min(progress.done + 1, progress.total)} sur ${progress.total}`
-                  : 'Cela peut prendre jusqu’à une minute.'}
-              </p>
-              <div className="mt-5 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-slate-100">
-                {progress.total > 1 ? (
-                  <div
-                    className="h-full rounded-full bg-brand-600 transition-all duration-500"
-                    style={{ width: `${Math.max(6, percent)}%` }}
-                  />
-                ) : (
-                  <div className="animate-slide h-full w-1/3 rounded-full bg-brand-600" />
-                )}
+              <div>
+                <p className="text-base font-semibold text-slate-900">Transcription en cours</p>
+                <p className="text-sm text-slate-500">Gardez cette page ouverte : le texte s’affichera ici.</p>
               </div>
-              <Button variant="ghost" size="sm" className="mt-4" onClick={() => abortRef.current?.abort()}>
-                Annuler
-              </Button>
+            </div>
+            <div className="mt-5">
+              <ProgressBar percent={percent} label={stage} onCancel={() => abortRef.current?.abort()} />
             </div>
           </Card>
         ) : (

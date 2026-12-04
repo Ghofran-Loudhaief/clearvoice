@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, Copy, Download, Languages } from 'lucide-react'
-import { Button, Card, Notice } from './ui'
+import { Button, Card, Notice, ProgressBar } from './ui'
 import { ApiError, translate } from '../lib/api'
 import type { TargetLanguage } from '../lib/api'
 import { downloadBlob, languageName } from '../lib/audio'
 import type { Translation } from '../lib/store'
+import { useProgress } from '../lib/useProgress'
 
 const TARGETS: { value: TargetLanguage; label: string }[] = [
   { value: 'fr', label: 'Français' },
@@ -35,6 +36,9 @@ export default function TranslationCard({
   const [working, setWorking] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+  const [progress, setProgress] = useState({ done: 0, total: 1 })
+  const resultRef = useRef<HTMLTextAreaElement>(null)
+  const percent = useProgress({ active: working, done: progress.done, total: progress.total, stepSeconds: 10 })
   const abortRef = useRef<AbortController | null>(null)
   const saveTimer = useRef<number | undefined>(undefined)
 
@@ -58,15 +62,23 @@ export default function TranslationCard({
     }
     setError(null)
     setWorking(true)
+    setProgress({ done: 0, total: 1 })
     const controller = new AbortController()
     abortRef.current = controller
     try {
-      const result = await translate(sourceText, target, controller.signal)
+      const result = await translate(
+        sourceText,
+        target,
+        (done, total) => setProgress({ done, total: Math.max(1, total) }),
+        controller.signal,
+      )
       if (!result.trim()) {
         setError('La traduction est vide. Réessayez.')
       } else {
         setText(result)
         onChange({ text: result, language: target, updatedAt: Date.now() })
+        // On amène le résultat sous les yeux de l'utilisateur.
+        window.setTimeout(() => resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 80)
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return
@@ -128,15 +140,23 @@ export default function TranslationCard({
             </option>
           ))}
         </select>
-        <Button icon={Languages} onClick={run} loading={working} disabled={disabled}>
-          {working ? 'Traduction en cours…' : translation ? 'Traduire à nouveau' : 'Traduire'}
+        <Button icon={Languages} onClick={run} disabled={disabled || working}>
+          {translation ? 'Traduire à nouveau' : 'Traduire'}
         </Button>
-        {working && (
-          <Button variant="ghost" onClick={() => abortRef.current?.abort()}>
-            Annuler
-          </Button>
-        )}
       </div>
+      {working && (
+        <div className="mt-4 rounded-xl border border-line bg-slate-50/60 p-4">
+          <ProgressBar
+            percent={percent}
+            label={
+              progress.total > 1
+                ? `Traduction · partie ${Math.min(progress.done + 1, progress.total)} sur ${progress.total}`
+                : 'Traduction en cours…'
+            }
+            onCancel={() => abortRef.current?.abort()}
+          />
+        </div>
+      )}
       {sameLanguage && !working && (
         <p className="mt-2 text-[13px] text-slate-500">
           Le texte semble déjà être dans cette langue : choisissez-en une autre pour le traduire.
@@ -149,9 +169,10 @@ export default function TranslationCard({
         </div>
       )}
 
-      {translation && (
+      {translation && !working && (
         <>
           <textarea
+            ref={resultRef}
             dir="auto"
             value={text}
             onChange={(event) => edit(event.target.value)}

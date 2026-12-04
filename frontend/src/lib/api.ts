@@ -140,56 +140,108 @@ export async function exportPdf(title: string, text: string): Promise<Blob> {
 
 export type TargetLanguage = 'fr' | 'en' | 'ar'
 
-export async function translate(text: string, target: TargetLanguage, signal?: AbortSignal): Promise<string> {
-  const res = await request('/api/translate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, target }),
-    signal,
-  })
-  return (await res.json()).text
-}
-
 export interface TranscriptionResult {
   text: string
   language: string
 }
 
-export async function transcribe(
+export interface StreamHandlers {
+  /** Avancement réel de l'envoi du fichier, de 0 à 100. */
+  onUpload?: (percent: number) => void
+  /** Avancement réel du traitement : parties terminées sur le total. */
+  onProgress?: (done: number, total: number) => void
+}
+
+/**
+ * Requête dont la réponse arrive ligne par ligne (NDJSON) : lignes `progress`,
+ * puis une ligne `result` ou `error`. XMLHttpRequest permet de suivre à la fois
+ * l'envoi du fichier et l'arrivée des lignes.
+ */
+function streamRequest(
+  path: string,
+  body: FormData | string,
+  handlers: StreamHandlers,
+  signal?: AbortSignal,
+): Promise<TranscriptionResult> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', path)
+    if (typeof body === 'string') xhr.setRequestHeader('Content-Type', 'application/json')
+    let read = 0
+    let result: TranscriptionResult | null = null
+    let failure: ApiError | null = null
+
+    const consume = (final: boolean) => {
+      const text = xhr.responseText
+      let end = text.indexOf('\n', read)
+      while (end !== -1 || (final && read < text.length)) {
+        const line = text.slice(read, end === -1 ? text.length : end).trim()
+        read = end === -1 ? text.length : end + 1
+        if (line) {
+          try {
+            const msg = JSON.parse(line)
+            if (msg.type === 'progress') handlers.onProgress?.(msg.done, msg.total)
+            else if (msg.type === 'result') result = { text: msg.text, language: msg.language }
+            else if (msg.type === 'error')
+              failure = new ApiError(msg.detail, msg.code, msg.partial_text || undefined, msg.language || undefined)
+          } catch {
+            /* ligne incomplète ou illisible : ignorée */
+          }
+        }
+        end = text.indexOf('\n', read)
+      }
+    }
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) handlers.onUpload?.(Math.round((event.loaded / event.total) * 100))
+    }
+    xhr.upload.onload = () => handlers.onUpload?.(100)
+    xhr.onprogress = () => {
+      if (xhr.status >= 200 && xhr.status < 300) consume(false)
+    }
+    xhr.onerror = () => reject(new ApiError(OFFLINE, 'offline'))
+    xhr.onabort = () => reject(new DOMException('Annulé', 'AbortError'))
+    xhr.onload = () => {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        let detail = ''
+        try {
+          detail = JSON.parse(xhr.responseText).detail
+        } catch {
+          /* réponse non JSON */
+        }
+        reject(
+          typeof detail === 'string' && detail
+            ? new ApiError(detail, String(xhr.status))
+            : new ApiError(xhr.status >= 502 ? OFFLINE : 'Une erreur est survenue. Réessayez.', String(xhr.status)),
+        )
+        return
+      }
+      consume(true)
+      if (failure) reject(failure)
+      else if (result) resolve(result)
+      else reject(new ApiError('Le traitement a été interrompu. Réessayez.', 'interrupted'))
+    }
+    signal?.addEventListener('abort', () => xhr.abort())
+    xhr.send(body)
+  })
+}
+
+export function transcribe(
   blob: Blob,
   filename: string,
   language: Language,
-  onProgress: (done: number, total: number) => void,
+  handlers: StreamHandlers,
   signal?: AbortSignal,
 ): Promise<TranscriptionResult> {
-  const res = await request('/api/transcribe', {
-    method: 'POST',
-    body: form(blob, filename, { language }),
-    signal,
-  })
-  const reader = res.body!.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let result: TranscriptionResult | null = null
+  return streamRequest('/api/transcribe', form(blob, filename, { language }), handlers, signal)
+}
 
-  const handle = (line: string) => {
-    if (!line.trim()) return
-    const msg = JSON.parse(line)
-    if (msg.type === 'progress') onProgress(msg.done, msg.total)
-    else if (msg.type === 'result') result = { text: msg.text, language: msg.language }
-    else if (msg.type === 'error')
-      throw new ApiError(msg.detail, msg.code, msg.partial_text || undefined, msg.language || undefined)
-  }
-
-  for (;;) {
-    const { done, value } = await reader.read()
-    buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() ?? ''
-    lines.forEach(handle)
-    if (done) break
-  }
-  handle(buffer)
-  if (!result) throw new ApiError('La transcription a été interrompue. Réessayez.', 'interrupted')
-  return result
+export async function translate(
+  text: string,
+  target: TargetLanguage,
+  onProgress: (done: number, total: number) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await streamRequest('/api/translate', JSON.stringify({ text, target }), { onProgress }, signal)
+  return result.text
 }

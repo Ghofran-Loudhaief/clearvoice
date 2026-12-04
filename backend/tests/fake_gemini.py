@@ -5,8 +5,10 @@ modèle) sans clé ni réseau :  GEMINI_API_BASE=http://127.0.0.1:8765
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import os
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -36,6 +38,7 @@ async def models(request: Request):
 async def generate(model_call: str, request: Request):
     model = model_call.split(":")[0]
     body = await request.json()
+    await asyncio.sleep(float(os.getenv("FAKE_DELAY", "0")))  # pour observer la progression
     key = request.headers.get("x-goog-api-key")
     first = body["contents"][0]["parts"][0]
     if "inlineData" not in first:  # demande de traduction (texte seul)
