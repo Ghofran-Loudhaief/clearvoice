@@ -12,7 +12,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import dtln, lalal
+from . import dtln
 from .config import settings
 
 # Modèle « beguiling-drafter » : sur nos essais, il préserve la voix là où le modèle
@@ -27,7 +27,6 @@ RNNOISE_MODEL = "bd.rnnn"
 # Le second passage retire le bruit laissé par le premier, surtout dans les pauses.
 # AMBIENCE : part du son d'origine réinjectée après DTLN, pour un rendu moins « studio ».
 STRENGTHS = ("light", "balanced", "strong")
-ONLINE = "online"  # niveau « Maximum » : service en ligne LALAL.AI, sur choix explicite de l'utilisateur
 RNNOISE_PASSES = {"light": (1.0, 0.5), "balanced": (1.0, 0.5), "strong": (1.0, 1.0)}
 DTLN_LEVELS = {"balanced": 0.03, "strong": 0.0}  # niveau -> AMBIENCE
 CROSSOVER_HZ = 7500  # DTLN traite la voix jusqu'à 8 kHz ; RNNoise garde les aigus au-delà
@@ -45,8 +44,6 @@ class AudioInfo:
     duration: float
     channels: int
     sample_rate: int
-    # Renseigné quand le service en ligne a échoué et que le nettoyage local a pris le relais.
-    fallback_reason: str = ""
 
 
 def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 1800) -> subprocess.CompletedProcess:
@@ -173,25 +170,10 @@ def denoise(src: Path, dst: Path, strength: str = "balanced") -> AudioInfo:
     prepare = f"[0:a:0]highpass=f=70,aresample=48000,aformat=channel_layouts={layout}"
 
     voice = None
-    online = None
-    if strength == ONLINE:
-        online = dst.with_name("online_voice")
-        try:
-            lalal.clean_voice(src, online)
-            inputs = ["-i", str(online.resolve())]
-        except lalal.LalalError as exc:
-            # Le service en ligne passe en premier ; s'il échoue, le meilleur niveau local prend le relais.
-            online.unlink(missing_ok=True)
-            online = None
-            info.fallback_reason = str(exc)
-            strength = "strong"
-    if online is None and strength in DTLN_LEVELS and dtln.available():
+    if strength in DTLN_LEVELS and dtln.available():
         voice = _clean_with_dtln(src, dst.parent, channels)
 
-    if online is not None:
-        # Le service a déjà nettoyé la voix : il ne reste qu'à la mettre au format de ClearVoice.
-        graph = f"[0:a:0]aresample=48000,aformat=channel_layouts={layout}[clean]"
-    elif voice is None:
+    if voice is None:
         graph = f"{prepare},{_rnnoise(strength)}[clean]"
     else:
         inputs += ["-f", "f32le", "-ar", str(dtln.SAMPLE_RATE), "-ac", str(channels), "-i", str(voice.resolve())]
@@ -230,9 +212,8 @@ def denoise(src: Path, dst: Path, strength: str = "balanced") -> AudioInfo:
         ],
         cwd=settings.models_dir,
     )
-    for temporary in (voice, online):
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    if voice is not None:
+        voice.unlink(missing_ok=True)
     if res.returncode != 0 or not stage.exists():
         raise AudioError("Le nettoyage a échoué sur ce fichier. Essayez un autre format.")
 

@@ -82,7 +82,6 @@ async def status():
         "ready": settings.ffmpeg_available,
         "transcription_available": settings.gemini_configured or settings.groq_configured,
         "transcription_provider": "groq" if settings.groq_configured else "gemini",
-        "online_denoise_available": settings.lalal_configured,
         "max_upload_mb": settings.max_upload_mb,
         "max_video_mb": settings.max_video_mb,
         "max_duration_minutes": settings.max_duration_minutes,
@@ -93,14 +92,8 @@ async def status():
 async def denoise(
     file: UploadFile = File(...), strength: str = Form("balanced"), format: str = Form("wav")
 ):
-    """Nettoie l'audio et renvoie un fichier WAV ou FLAC. L'original n'est pas modifié.
-
-    Tout se fait en local, sauf le niveau « online », choisi explicitement par l'utilisateur.
-    """
-    if strength == audio.ONLINE:
-        if not settings.lalal_configured:
-            raise HTTPException(503, "Le niveau Maximum n'est pas configuré sur ce serveur.")
-    elif strength not in audio.STRENGTHS:
+    """Nettoie l'audio en local et renvoie un fichier WAV ou FLAC. L'original n'est pas modifié."""
+    if strength not in audio.STRENGTHS:
         raise HTTPException(422, "Niveau de nettoyage inconnu.")
     workdir = Path(tempfile.mkdtemp(prefix="clearvoice_"))
     try:
@@ -114,11 +107,7 @@ async def denoise(
     return FileResponse(
         dst,
         media_type="audio/flac" if dst.suffix == ".flac" else "audio/wav",
-        headers={
-            "X-Audio-Duration": f"{info.duration:.3f}",
-            # « local » : le service en ligne a échoué, le nettoyage a été fait sur ce serveur.
-            "X-Denoise-Engine": "local" if strength != audio.ONLINE or info.fallback_reason else "online",
-        },
+        headers={"X-Audio-Duration": f"{info.duration:.3f}"},
         background=BackgroundTask(_cleanup, workdir),
     )
 

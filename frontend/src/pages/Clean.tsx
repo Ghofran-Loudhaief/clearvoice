@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { ArrowRight, Download, FileAudio, FileText, Mic, RotateCcw, Sparkles } from 'lucide-react'
 import { AudioPlayer, ComparePlayer } from '../components/AudioPlayer'
 import { Button, Card, EmptyState, Notice, PageHeader, buttonClass, cx } from '../components/ui'
-import { ApiError, cleanedFileName, convertToMp3, convertToWav, denoise, getStatus } from '../lib/api'
+import { ApiError, cleanedFileName, convertToMp3, convertToWav, denoise } from '../lib/api'
 import type { Strength } from '../lib/api'
 import { downloadBlob, formatTime } from '../lib/audio'
 import { useObjectUrl, useSessions } from '../lib/store'
@@ -13,25 +13,10 @@ const STRENGTHS: { value: Strength; label: string; hint: string }[] = [
   { value: 'balanced', label: 'Équilibré', hint: 'Recommandé' },
   { value: 'strong', label: 'Intense', hint: 'Lieux très bruyants' },
 ]
-// Proposé seulement si le serveur dispose d'une licence LALAL.AI.
-const ONLINE = { value: 'online' as Strength, label: 'Maximum', hint: 'Meilleure qualité · en ligne' }
 
 export default function Clean() {
   const { current, update, ready } = useSessions()
   const [strength, setStrength] = useState<Strength>(current?.strength ?? 'balanced')
-  const [online, setOnline] = useState(false)
-  useEffect(() => {
-    getStatus()
-      .then((status) => {
-        const available = Boolean(status.online_denoise_available)
-        setOnline(available)
-        if (available && !current?.strength) setStrength('online')
-      })
-      .catch(() => setOnline(false))
-  }, [])
-  // Quand il est disponible, le service en ligne est proposé en premier et choisi par défaut.
-  const options = online ? [ONLINE, ...STRENGTHS] : STRENGTHS
-  const [fellBack, setFellBack] = useState(false)
   const [working, setWorking] = useState(false)
   const [converting, setConverting] = useState<'wav' | 'mp3' | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -40,9 +25,8 @@ export default function Clean() {
   const cleanedUrl = useObjectUrl(current?.cleaned)
 
   useEffect(() => {
-    setStrength(current?.strength ?? (online ? 'online' : 'balanced'))
+    setStrength(current?.strength ?? 'balanced')
     setError(null)
-    setFellBack(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id])
 
@@ -66,14 +50,12 @@ export default function Clean() {
 
   const run = async () => {
     setError(null)
-    setFellBack(false)
     setWorking(true)
     const controller = new AbortController()
     abortRef.current = controller
     try {
-      const { cleaned, fellBack } = await denoise(current.original, current.fileName, strength, controller.signal)
+      const cleaned = await denoise(current.original, current.fileName, strength, controller.signal)
       update({ cleaned, strength })
-      setFellBack(fellBack)
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
         setError(err instanceof ApiError ? err.message : 'Le nettoyage a échoué. Réessayez.')
@@ -138,11 +120,6 @@ export default function Clean() {
         </Card>
 
         {error && <Notice kind="error">{error}</Notice>}
-        {fellBack && (
-          <Notice>
-            Le service LALAL.AI n’a pas répondu : ClearVoice a nettoyé l’audio lui-même, avec son niveau Intense.
-          </Notice>
-        )}
 
         {working ? (
           <Card className="p-6 sm:p-8">
@@ -154,9 +131,7 @@ export default function Clean() {
                 Nettoyage en cours…
               </p>
               <p className="mt-1 text-sm text-slate-500">
-                {strength === 'online'
-                  ? 'Envoi au service LALAL.AI et attente du résultat…'
-                  : 'Cela peut prendre de quelques secondes à quelques minutes selon la durée.'}
+                Cela peut prendre de quelques secondes à quelques minutes selon la durée.
               </p>
               <div className="mt-5 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-slate-100">
                 <div className="animate-slide h-full w-1/3 rounded-full bg-brand-600" />
@@ -174,16 +149,10 @@ export default function Clean() {
             <p className="mt-1 text-sm text-slate-500">
               {done
                 ? 'Le résultat ne vous convient pas ? Essayez un autre niveau.'
-                : online
-                  ? 'Le niveau Maximum donne le meilleur résultat ; les autres restent traités sur notre serveur.'
-                  : 'Le niveau équilibré convient à la plupart des enregistrements.'}
+                : 'Le niveau équilibré convient à la plupart des enregistrements.'}
             </p>
-            <div
-              role="radiogroup"
-              aria-label="Niveau de nettoyage"
-              className={cx('mt-4 grid gap-2', online ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3')}
-            >
-              {options.map((option) => {
+            <div role="radiogroup" aria-label="Niveau de nettoyage" className="mt-4 grid gap-2 sm:grid-cols-3">
+              {STRENGTHS.map((option) => {
                 const active = strength === option.value
                 return (
                   <button
@@ -207,13 +176,6 @@ export default function Clean() {
                 )
               })}
             </div>
-
-            {strength === 'online' && (
-              <p className="mt-3 text-[13px] text-slate-500">
-                Avec ce niveau, votre audio est envoyé au service en ligne LALAL.AI, puis supprimé chez eux dès le
-                résultat reçu. Les autres niveaux restent traités sur le serveur de ClearVoice.
-              </p>
-            )}
 
             <div className="mt-5">
               {!done ? (
