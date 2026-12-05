@@ -6,6 +6,7 @@ import os
 import subprocess
 
 os.environ["GEMINI_API_KEY"] = ""
+os.environ["LALAL_LICENSE_KEY"] = ""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -170,3 +171,11 @@ def test_dtln_engine_is_available_and_keeps_the_length(tmp_path):
     assert dst.stat().st_size == src.stat().st_size
     # Un bruit sans voix doit sortir nettement plus faible qu'il n'est entré.
     assert np.abs(np.fromfile(dst, np.float32)).mean() < np.abs(np.fromfile(src, np.float32)).mean() / 2
+
+
+def test_online_level_is_hidden_and_refused_without_a_license(noisy_wav):
+    assert client.get("/api/status").json()["online_denoise_available"] is False
+    with noisy_wav.open("rb") as f:
+        res = client.post("/api/denoise", files={"file": ("essai.wav", f)}, data={"strength": "online"})
+    assert res.status_code == 503
+

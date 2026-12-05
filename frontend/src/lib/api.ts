@@ -1,12 +1,14 @@
 // Client de l'API ClearVoice. Aucune clé n'est manipulée ici : tout passe par le backend.
 
-export type Strength = 'light' | 'balanced' | 'strong'
+// 'online' : niveau « Maximum », traité par le service en ligne LALAL.AI (si le serveur a une licence).
+export type Strength = 'light' | 'balanced' | 'strong' | 'online'
 export type Language = 'auto' | 'fr' | 'en' | 'ar'
 
 export interface ServerStatus {
   ready: boolean
   transcription_available: boolean
   transcription_provider?: 'gemini' | 'groq'
+  online_denoise_available?: boolean
   max_upload_mb: number
   max_video_mb: number
   max_duration_minutes: number
@@ -69,7 +71,7 @@ export async function denoise(
   filename: string,
   strength: Strength,
   signal?: AbortSignal,
-): Promise<Blob> {
+): Promise<{ cleaned: Blob; fellBack: boolean }> {
   // FLAC : même son que le WAV, sans perte, mais bien plus léger, donc reçu plus vite.
   const res = await request('/api/denoise', {
     method: 'POST',
@@ -77,7 +79,9 @@ export async function denoise(
     signal,
   })
   const type = res.headers.get('content-type')?.includes('flac') ? 'audio/flac' : 'audio/wav'
-  return new Blob([await res.arrayBuffer()], { type })
+  // Le service en ligne a échoué : le serveur a nettoyé lui-même, avec son meilleur niveau.
+  const fellBack = strength === 'online' && res.headers.get('x-denoise-engine') === 'local'
+  return { cleaned: new Blob([await res.arrayBuffer()], { type }), fellBack }
 }
 
 export async function convertToMp3(blob: Blob, filename: string): Promise<Blob> {

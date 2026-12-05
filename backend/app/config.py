@@ -40,6 +40,13 @@ class Settings:
     groq_api_base: str = field(
         default_factory=lambda: (os.getenv("GROQ_API_BASE", "") or "https://api.groq.com/openai/v1").rstrip("/")
     )
+    # Facultatif et payant : nettoyage « Maximum » par le service en ligne LALAL.AI.
+    lalal_license_key: str = field(default_factory=lambda: os.getenv("LALAL_LICENSE_KEY", "").strip())
+    lalal_splitter: str = field(default_factory=lambda: (os.getenv("LALAL_SPLITTER", "") or "auto").strip())
+    lalal_noise_level: int = field(default_factory=lambda: max(0, min(_int("LALAL_NOISE_LEVEL", 1), 2)))
+    lalal_api_base: str = field(
+        default_factory=lambda: (os.getenv("LALAL_API_BASE", "") or "https://www.lalal.ai/api/v1").rstrip("/")
+    )
     # Nombre d'appels Gemini envoyés en même temps (segments audio, blocs de texte).
     gemini_parallel: int = field(default_factory=lambda: max(1, min(_int("GEMINI_PARALLEL", 3), 8)))
     max_upload_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_MB", 200))
@@ -66,6 +73,10 @@ class Settings:
     @property
     def groq_configured(self) -> bool:
         return bool(self.groq_api_key)
+
+    @property
+    def lalal_configured(self) -> bool:
+        return bool(self.lalal_license_key)
 
     @property
     def ffmpeg_available(self) -> bool:

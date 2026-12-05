@@ -20,6 +20,10 @@ SAMPLE_RATE = 16000
 BLOCK = 512  # 32 ms
 SHIFT = 128  # 8 ms
 MODEL_FILES = ("dtln_1.onnx", "dtln_2.onnx")
+# Le réseau a besoin de quelques secondes pour « apprendre » le bruit ambiant. On lui fait
+# donc d'abord écouter le début du fichier (lu à l'envers), sans garder ce qu'il produit :
+# le vrai passage commence avec un réseau déjà réglé. Utile surtout pour les fichiers courts.
+WARMUP_SECONDS = 3.0
 
 _lock = threading.Lock()
 _sessions = None
@@ -82,6 +86,26 @@ class _Channel:
         return self.out[:SHIFT].copy()
 
 
+def _warm_up(np, fin, states, channels: int, total: int) -> None:
+    wanted = int(WARMUP_SECONDS * SAMPLE_RATE) // SHIFT * SHIFT
+    count = min(total, wanted) // SHIFT * SHIFT
+    if count == 0:
+        return
+    head = np.frombuffer(fin.read(count * channels * 4), np.float32).reshape(count, channels)
+    fin.seek(0)
+    # Aller-retour sur le début (… à l'endroit, puis à l'envers) pour finir pile sur le
+    # premier échantillon : l'enchaînement avec le vrai passage est continu.
+    pieces, length, backwards = [], 0, True
+    while length < wanted:
+        pieces.append(head[::-1] if backwards else head)
+        length += count
+        backwards = not backwards
+    primer = np.concatenate(pieces[::-1])
+    for start in range(0, len(primer), SHIFT):
+        for c in range(channels):
+            states[c].step(primer[start:start + SHIFT, c])
+
+
 def process(src: Path, dst: Path, channels: int) -> None:
     """Nettoie un fichier PCM brut (flottants 32 bits, 16 kHz, canaux entrelacés)."""
     import numpy as np
@@ -93,6 +117,7 @@ def process(src: Path, dst: Path, channels: int) -> None:
     total = src.stat().st_size // (channels * 4)
     written = -delay
     with src.open("rb") as fin, dst.open("wb") as fout:
+        _warm_up(np, fin, states, channels, total)
         while written < total:
             raw = fin.read(frame_bytes)
             frame = np.zeros(SHIFT * channels, np.float32)
